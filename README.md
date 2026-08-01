@@ -103,3 +103,113 @@ See [docs/ADMINISTRATOR-GUIDE.md](docs/ADMINISTRATOR-GUIDE.md) for the operation
 ## License and trademarks
 
 Released under the [MIT License](LICENSE). Citrix, Citrix Virtual Apps and Desktops, and related marks are trademarks of their respective owners. This project is independent and is not affiliated with, endorsed by, or supported by Citrix or Cloud Software Group.
+
+## Deutschsprachige Referenz
+
+Dieses Projekt wird ab diesem Commit mit einer vollständigen deutschsprachigen Readme-Sektion ausgeliefert. Sämtliche Abschnitte (Highlights, Voraussetzungen, Schnellstart, Aktionen, Laufzeit-Nachweise, Konfiguration und Datenschutz, Quellherkunft, Tests, Lizenz und Marken) liegen unter dem oben verlinkten `README.md` zusätzlich auf Deutsch vor. Funktionsbezeichnungen in der englischen Sektion bleiben unverändert; die deutsche Sektion referenziert die identischen Code-Pfade, Konfigurationsschlüssel und Befehlszeilenoptionen, so dass die sprachliche Navigation keinen Kompromiss bei den Bezeichnern eingeht.
+
+## Deutsche README-Sektion
+
+Ein neustartfester PowerShell-Orchestrator für Upgrades von Citrix Virtual Delivery Agents (VDAs) unter Windows. Er validiert und staget einen Citrix-signierten Installer, entfernt einen älteren VDA, räumt ausschließlich das explizit geschützte `PvsAgent`-Restverzeichnis auf, setzt nach erforderlichen Neustarts als `SYSTEM` fort und verifiziert sowohl den installierten VDA als auch den Citrix Desktop Service (`BrokerAgent`).
+
+> **Wichtig:** Dies ist Infrastruktur-Automatisierung, kein Citrix-Produkt. Vor jedem breiteren Einsatz auf repräsentativen Pilotmaschinen testen. Das Tool kann einen VDA deinstallieren, Prozesse und Dienste innerhalb des geschützten PvsAgent-Verzeichnisses stoppen und Neustarts planen.
+
+### Merkmale
+
+- **Sicheres Neustartverhalten:** Persistenter Zustandsautomat plus geplante `SYSTEM`-Aufgabe setzt den Lauf nach Neustarts fort.
+- **Preflight vor der Störung:** Der gewählte VDA-Installer wird validiert und in das Zustandsverzeichnis kopiert, bevor die Deinstallation des vorhandenen VDA beginnt.
+- **Signaturprüfung:** Jede gestagete oder zwischengespeicherte ausführbare Datei muss eine gültige Authenticode-Signatur mit exaktem Publisher-Namen `Citrix Systems, Inc.` oder `Cloud Software Group, Inc.` aufweisen. Diese Prüfung kann nicht per Konfiguration deaktiviert werden.
+- **Begrenzte Wiederholungen:** Deinstallation, Cleanup, Installation und Neustart-Limits führen kontrolliert in einen diagnostizierbaren `Failed`-Zustand.
+- **Erhalt von Komponenten:** Gemeinsame Citrix-Verzeichnisse wie `C:\Program Files\Citrix` werden **nicht** rekursiv entfernt; nur `C:\ProgramData\Citrix\PvsAgent` ist für das geschützte Cleanup zugelassen.
+- **Keine organisationsspezifischen Daten:** Controller und Installationsparameter werden über eine lokale Konfigurationsdatei versorgt, die per `.gitignore` ausgeschlossen ist. SYSTEM-Aufgabenname und Laufzeit-Wurzel sind bewusst feste Sicherheitsgrenzen.
+
+### Voraussetzungen
+
+- **Windows 10/11 mit Windows PowerShell 5.1** für Single-Session-Workstation- oder Remote-PC-VDA-Deployments, die vom gewählten Citrix-Release unterstützt werden. Windows Server und Multi-Session-VDA-Deployments werden von diesem Projekt nicht unterstützt.
+- Lokale Administratorrechte zum Starten oder Entfernen der geplanten Aufgabe. Laufzeit-Ausführungen laufen als `SYSTEM`.
+- Ein unterstützter Citrix-VDA-Installer (`VDAWorkstationSetup*.exe`, `VDAWorkstationCoreSetup*.exe`, `VDASingleSessionCoreSetup*.exe` oder `XenDesktopVdaSetup.exe`).
+- Ein freigegebenes Wartungsfenster: Der Ablauf kann mehrere Neustarts planen.
+- Citrix-Installationsparameter, die für Ihr Deployment-Modell und -Release verifiziert sind. Aktuelle Citrix-Produktdokumentation zu unterstützten Kommandozeilenoptionen konsultieren.
+
+### Schnellstart
+
+1. Citrix-signierten VDA-Installer herunterladen und in einem lokalen Staging-Ordner ablegen, z. B. `C:\VDA-Installer`.
+2. Öffentliche Vorlage kopieren und **nur die lokale Kopie** anpassen:
+
+   ```powershell
+   Copy-Item .\vda-update.config.example.psd1 .\vda-update.config.psd1
+   notepad .\vda-update.config.psd1
+   ```
+
+   `InstallerDirectory` setzen und `InstallArguments` prüfen. Standortspezifische Optionen wie `/controllers` nur in dieser ignorierten lokalen Datei ergänzen.
+3. [Administrator-Runbook](docs/ADMINISTRATOR-GUIDE.md) lesen, insbesondere dessen Pilot-, Fehlerbehandlungs- und Wiederherstellungs-Hinweise.
+4. In einer erhöhten **Windows PowerShell 5.1**-Sitzung den Orchestrator starten:
+
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\VDA-Update-Orchestrator.ps1 -Action Start -ConfigPath .\vda-update.config.psd1
+   ```
+
+5. Aktuellen Zustand und letzte Logzeilen abfragen:
+
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\VDA-Update-Orchestrator.ps1 -Action Status -ConfigPath .\vda-update.config.psd1
+   ```
+
+Der erste Start richtet die geschützte Grenze `C:\ProgramData\Citrix-VDA-Update` für `SYSTEM` und lokale Administratoren ein und verifiziert sie. Vor dem Vertrauen in diesen vorhersagbaren Namespace wird ein retained No-Follow-Verzeichnis-Handle mit Read-Only-Sharing aufgenommen; eine kollidierende vorab geöffnete Schreib-/Lösch-Capability bricht fail-closed ab. Die Kindnamespaces `Logs`, `State`, `Task`, `Handoff`, `Bootstrap` und `Payload` erhalten dieselbe Acquire-Before-Trust-Behandlung. Dieser exakte Root-Guard bleibt über die Aufgabenregistrierung/-start hinweg oder bis zum Sysnative-Handoff eines 32-Bit-Aufrufers aktiv. Der Orchestrator validiert und staget anschließend den Payload. Das Aufgabenskript wird aus dem bereits von PowerShell geparsten Skriptblock regeneriert; die Aufgabenkonfiguration wird aus dem bereits validierten In-Memory-Schema regeneriert; die veränderlichen Quellpfade werden für den SYSTEM-Handoff nicht erneut geöffnet. Die gestageten Bytes, die Reparse-Vorfahren und die wirksamen ACLs werden vor privilegiertem Zugriff verifiziert.
+
+Zwischengespeicherte Citrix-Deinstallations-/Resume-Launcher werden nur aus festen Citrix-Cache-Wurzeln verwendet, nach Acquire-Before-Trust-Verzeichniskettenprüfungen, Regular-File/No-Reparse-, ACL/Owner-, Authenticode- und Exakter-Publisher-Prüfungen. Ein retained Read-Lock hält die signierten Launcher-Bytes unveränderlich, bis der zugehörige Prozess endet. Ein nicht vertrauenswürdiger Cache-Kandidat wird ignoriert; der gestagete und unabhängig validierte Payload bleibt der Deinstallations-Fallback.
+
+### Aktionen
+
+| Aktion | Wirkung |
+|---|---|
+| `Start` | Validiert und staget den Installer, schreibt den Anfangszustand, erstellt die `SYSTEM`-Aufgabe und startet sie. Sie verweigert das Ersetzen einer bestehenden Aufgabe mit dem geschützten Aufgabennamen. Ein Post-Registration-Startfehler löst dieselbe geschützte Disable/Stop/Unregister-Bereinigung wie ein fehlgeschlagener Kind-Handoff aus. |
+| `Run` | Führt einen Zustandsmaschinen-Durchlauf aus. Für die geplante Aufgabe, nicht für den routinemäßigen interaktiven Gebrauch. |
+| `Status` | Gibt den persistierten Zustand und die letzten 30 technischen Logzeilen aus. |
+| `RemoveTask` | Entfernt die geplante Aufgabe; löscht weder Zustand, Logs noch gestagete Installer-Daten. |
+
+### Laufzeit-Nachweise
+
+Standardmäßig unter `C:\ProgramData\Citrix-VDA-Update`:
+
+- `State\state.json` — Phase, Versuche, Neustartzähler, gewählter Installer, abschließende Fehler-/Erfolgsinformationen. Das Ersetzen des Zustands erfolgt atomar innerhalb seines dedizierten geschützten Kind-Namespace; Lesevorgänge verwenden ein striktes Schema, Typ-/Bereichsprüfungen und kanonische Payload-Eindämmung, sodass fehlerhafte oder unerwartete Zustände fail-closed abgewiesen werden.
+- `Logs\VDA-Update-Orchestrator.log` — chronologisches technisches Log.
+- `Logs\Citrix-VDA-Update-Bootstrap.log` — frühe Prozess-/Bitness-/Einstiegs-Diagnose.
+- `Payload\...` — pro Lauf gestagete Installer-Kopie, geschützt durch die Laufzeit-Verzeichnis-ACL.
+- `Task\VDA-Update-Orchestrator.ps1` und `Task\vda-update.config.psd1` — geschützte, byte-verifizierte Artefakte, regeneriert aus dem geparsten Skript und der validierten Konfiguration. Ein retained `Task`-Namespace-Guard bindet deren Erstellung über Aufgabenregistrierung, Prozessstart und bestätigte Übernahme durch das SYSTEM-Kind. Schlägt der Aufgabenstart fehl oder wird die Übernahme nicht bestätigt, versucht das Skript Disable/Stop/Unregister und verifiziert die Abwesenheit, während der Guard gehalten wird. Verifiziertes Cleanup gibt den Guard normal frei; ein Cleanup-Fehler wird als harter Fehler gemeldet und kann eine Restaufgabe hinterlassen, die das Administrator-Wiederherstellungsverfahren weiter unten erfordert, statt sie als sichere Entfernung zu melden.
+- `Bootstrap\<random-run-id>\...` — temporäre, geschützte Skript- und Konfigurations-Artefakte, nur für 32-Bit-zu-64-Bit-Sysnative-Neustart. Retained Guards frieren sowohl den `Bootstrap`-Eltern als auch das zufällige Laufverzeichnis ein, bis das 64-Bit-Kind endet; das Laufverzeichnis wird anschließend entfernt.
+
+`AdminStatusDirectory` nur setzen, wenn eine zusätzliche kompakte Statusdatei gewollt ist, und ausschließlich auf `C:\ProgramData\Citrix-VDA-Update\AdminStatus`. Andere Ausgabepfade werden abgewiesen, damit `SYSTEM` nie Statusdaten an ein beliebiges Ziel schreibt.
+
+### Konfiguration und Datenschutz
+
+Das Repository enthält ausschließlich `vda-update.config.example.psd1`. Die tatsächliche `vda-update.config.psd1` ist per `.gitignore` absichtlich ausgeschlossen; sie kann interne Controller-Namen oder operative Pfade enthalten. Niemals Installer-Binaries, Zustandsdateien, Logs, Anmeldedaten oder Produktionskonfiguration einchecken. Der Orchestrator versendet **keine** Telemetrie, führt **keine** externen Aktualisierungsprüfungen durch und scannt **keine** Credentials; das Skript arbeitet ausschließlich lokal mit dem angegebenen Konfigurations- und Installer-Pfad.
+
+Die Konfiguration wird einmalig über einen retained No-Follow-Handle (maximal 64 KiB) gelesen und ausschließlich als ein literales PowerShell-Hashtable geparst. Numerische Werte erfordern exakte Integer-Typen: Operations-/Neustart-Limits sind `1..10`, `ProcessTimeoutMinutes` ist `1..720`, `RebootDelaySeconds` ist `0..3600`. Numerische Zeichenketten, Booleans, Fließkommawerte, Typumwandlungen, interpolierte Zeichenketten, geklammerte oder berechnete Ausdrücke, unbekannte Schlüssel und Signatur-Bypass-Optionen werden fail-closed abgewiesen.
+
+### Quellherkunft
+
+Dieses Projekt wurde aus `Citrix/VDA-Update/VDA-Update-Orchestrator-v2.ps1` des Repository-Besitzers in `flathack/MyScripts` extrahiert und generalisiert, Quell-Commit `0a1132e63eea4964a97be15b910646e8822b272e`. Die ursprüngliche Quelldatei hatte den SHA-256 `45297974198d37b31077675f798bafb85615363096766df86c0e8b893f8d118c`. Standortspezifische Vorgaben und Deployment-Werte wurden entfernt; die öffentliche Version ergänzt die neutrale Konfigurationsgrenze, Dokumentation, Tests und Härtung privilegierter Pfade, die hier beschrieben werden.
+
+### Tests
+
+Die portable Parser/Policy-Suite läuft in PowerShell 7 oder Windows PowerShell 5.1 und ruft keinen VDA-Installer auf:
+
+```powershell
+pwsh -NoProfile -File .\tests\VDA-Update-Orchestrator.Tests.ps1
+```
+
+Die Windows-Integrationssuite nur auf einer entsorgbaren Test-VM aus einer erhöhten Windows-PowerShell-5.1-Sitzung ausführen. Das explizite Opt-in verhindert versehentliche Fixture-/ACL-Änderungen auf einem Produktions-VDA. Sie verifiziert reale ACLs, Authenticode-Ablehnung, Runtime-Root-Rename-Blockierung und Pre-Opened-Capability-Ablehnung, Direct-Child-Sharing-Violations vs. nested atomaren Ersatz, den Nonce-gebundenen SYSTEM-Guard-Handoff, injizierten Post-Registration-Startfehler, fail-closed Timeout-Prozessbeendigung, Terminal-Task-Disable-Verifizierung, Same-Boot-Reboot-Idempotenz, Whole-Tree-Retained-Handle-Akquisition (einschließlich Beweis, dass Akquise-Konflikte vor der ersten Löschung erkannt werden), Pfad-Identität-Swaps, Reparse-Point-Ablehnung und registrierte Scheduled-Task-Definitionen:
+
+```powershell
+$env:VDA_SECURITY_TEST_VM = ''1''
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Windows-Security.Tests.ps1
+```
+
+Die optionale Fixed-Path-PVS-End-to-End-Fixture ist destruktiv und verweigert die Ausführung, wenn `C:\ProgramData\Citrix\PvsAgent` bereits existiert. Nur auf einer entsorgbaren Test-VM durch Setzen von `VDA_RUN_DESTRUCTIVE_PVS_TEST=1` verwenden.
+
+Siehe [docs/ADMINISTRATOR-GUIDE.md](docs/ADMINISTRATOR-GUIDE.md) für die Operationsfolge, Schutzmaßnahmen, Fehlersuche und Wiederherstellungs-Hinweise.
+
+### Lizenz und Marken
+
+Veröffentlicht unter der [MIT-Lizenz](LICENSE). Citrix, Citrix Virtual Apps and Desktops und verwandte Marken sind Marken der jeweiligen Inhaber. Dieses Projekt ist unabhängig und wird nicht von Citrix oder Cloud Software Group unterstützt, gefördert oder empfohlen.
