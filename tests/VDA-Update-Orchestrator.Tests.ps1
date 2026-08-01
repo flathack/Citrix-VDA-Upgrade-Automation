@@ -1,0 +1,528 @@
+$ErrorActionPreference = 'Stop'
+
+$repositoryRoot = Split-Path -Parent $PSScriptRoot
+$scriptPath = Join-Path $repositoryRoot 'VDA-Update-Orchestrator.ps1'
+$configPath = Join-Path $repositoryRoot 'vda-update.config.example.psd1'
+$windowsSecurityTestPath = Join-Path $PSScriptRoot 'Windows-Security.Tests.ps1'
+
+function Assert-True {
+    param([bool]$Condition, [string]$Message)
+    if (-not $Condition) { throw $Message }
+}
+
+function Assert-Equal {
+    param($Actual, $Expected, [string]$Message)
+    if ($Actual -ne $Expected) {
+        throw "$Message Expected='$Expected', Actual='$Actual'."
+    }
+}
+
+Assert-True -Condition (Test-Path -LiteralPath $scriptPath) -Message 'Public orchestrator script is missing.'
+Assert-True -Condition (Test-Path -LiteralPath $configPath) -Message 'Public example configuration is missing.'
+Assert-True -Condition (Test-Path -LiteralPath $windowsSecurityTestPath) -Message 'Windows security integration tests are missing.'
+
+$tokens = $null
+$parseErrors = $null
+$resolvedScriptPath = (Resolve-Path -LiteralPath $scriptPath).ProviderPath
+[Management.Automation.Language.Parser]::ParseFile(
+    $resolvedScriptPath,
+    [ref]$tokens,
+    [ref]$parseErrors
+) | Out-Null
+Assert-Equal -Actual $parseErrors.Count -Expected 0 -Message 'PowerShell parser errors.'
+
+$windowsTokens = $null
+$windowsParseErrors = $null
+[Management.Automation.Language.Parser]::ParseFile(
+    (Resolve-Path -LiteralPath $windowsSecurityTestPath).ProviderPath,
+    [ref]$windowsTokens,
+    [ref]$windowsParseErrors
+) | Out-Null
+Assert-Equal -Actual $windowsParseErrors.Count -Expected 0 -Message 'Windows security test parser errors.'
+$windowsSecurityTestContent = Get-Content -LiteralPath $windowsSecurityTestPath -Raw
+Assert-True `
+    -Condition ($windowsSecurityTestContent -match '(?s)\$pvsFixtureCreated\s*=\s*\$false.*?if\s*\(\$pvsFixtureCreated\)\s*\{\s*Remove-Item\s+-LiteralPath\s+\$pvsPath') `
+    -Message 'Windows test cleanup must remove the fixed PVS path only when that test run created the fixture.'
+
+. $scriptPath -ConfigPath $configPath
+
+$installTaskDefinition = (Get-Command Install-VdaUpdateTask -ErrorAction Stop).Definition
+Assert-True -Condition ($installTaskDefinition -notmatch 'SourceScript|ConfigurationPath') -Message 'SYSTEM handoff must not reopen mutable source script or configuration paths.'
+Assert-True -Condition ($installTaskDefinition -match 'Assert-VdaFileSystemObjectAclProtected') -Message 'Staged SYSTEM script and configuration ACLs must be verified before task registration.'
+$removePvsDefinition = (Get-Command Remove-PvsAgentRemnants -ErrorAction Stop).Definition
+Assert-True -Condition ($removePvsDefinition -match 'Remove-VdaCleanupTreeByHandle') -Message 'PVS cleanup must delete through namespace-frozen retained handles.'
+Assert-True -Condition ($removePvsDefinition -notmatch 'Remove-Item\s+-LiteralPath\s+\$resolvedPath\s+-Recurse') -Message 'PVS cleanup must not return to path-based recursive deletion after validation.'
+$getConfigurationDefinition = (Get-Command Get-VdaConfiguration -ErrorAction Stop).Definition
+Assert-True -Condition ($getConfigurationDefinition -notmatch 'Import-PowerShellDataFile') -Message 'Configuration parsing must consume bytes from one retained no-follow read instead of reopening the path.'
+Assert-True -Condition ($getConfigurationDefinition -match 'Read-VdaConfigurationDataFile') -Message 'Configuration parsing must bind validation to the bytes read from the retained source handle.'
+Assert-True -Condition (-not [string]::IsNullOrWhiteSpace([string]$script:VdaExecutingScriptContent)) -Message 'The parsed in-memory script must be captured for SYSTEM handoff.'
+$publicScriptContent = Get-Content -LiteralPath $scriptPath -Raw
+Assert-True -Condition ($publicScriptContent -match 'OpenCleanupLocked') -Message 'Native cleanup must acquire a handle that denies write/delete sharing while the namespace is traversed.'
+Assert-True -Condition ($publicScriptContent -match 'SetFileInformationByHandle') -Message 'Native cleanup must delete the exact retained file identities instead of reopening mutable paths.'
+$initializeRuntimeDefinition = (Get-Command Initialize-VdaUpdateDirectory -ErrorAction Stop).Definition
+Assert-True -Condition ($initializeRuntimeDefinition -match 'OpenRuntimeRootLocked') -Message 'Runtime initialization must reject pre-existing write/delete handles before trusting the predictable ProgramData root.'
+Assert-True -Condition ($initializeRuntimeDefinition -match 'VdaRuntimeRootGuard') -Message 'Runtime initialization must retain the exact protected root identity beyond pathname validation.'
+Assert-True -Condition (([regex]::Matches($installTaskDefinition, 'Assert-VdaRuntimeRootGuardHeld')).Count -ge 2) -Message 'Scheduled-task registration and start must both require the retained runtime-root guard.'
+Assert-True -Condition ($publicScriptContent -match '(?s)Assert-VdaRuntimeRootGuardHeld\s+\$nativeProcess\s*=\s*Start-Process') -Message 'Sysnative relaunch must require the retained runtime-root guard immediately before process creation.'
+$runtimeGuardDisposeIndex = $publicScriptContent.LastIndexOf('$script:VdaRuntimeRootGuard.Dispose()')
+$sysnativeStartIndex = $publicScriptContent.IndexOf('$nativeProcess = Start-Process')
+Assert-True -Condition ($runtimeGuardDisposeIndex -gt $sysnativeStartIndex) -Message 'The runtime-root guard must outlive Sysnative process use and be disposed only by the outer entrypoint finally block.'
+Assert-True -Condition ($publicScriptContent -notmatch '(?s)\$nativeArguments\s*=.*?\$PSCommandPath') -Message '32-bit relaunch must not reopen the mutable source script path.'
+
+$config = Get-VdaConfiguration -Path $configPath
+Assert-Equal -Actual $config.InstallerDirectory -Expected 'C:\VDA-Installer' -Message 'Example installer directory.'
+$timeoutRange = @(
+    (Get-Command Invoke-MonitoredProcess -ErrorAction Stop).Parameters['TimeoutMinutes'].Attributes |
+        Where-Object { $_ -is [Management.Automation.ValidateRangeAttribute] }
+)[0]
+Assert-Equal -Actual $timeoutRange.MinRange -Expected 1 -Message 'Runtime process timeout lower bound must match accepted configuration and documentation.'
+Assert-Equal -Actual $timeoutRange.MaxRange -Expected 720 -Message 'Runtime process timeout upper bound must match accepted configuration and documentation.'
+Assert-Equal -Actual $config.StateDirectory -Expected 'C:\ProgramData\Citrix-VDA-Update' -Message 'Example state directory.'
+Assert-True -Condition ([string]::IsNullOrWhiteSpace([string]$config.AdminStatusDirectory)) -Message 'Example configuration must not publish administrator status to a network or local share by default.'
+Assert-True -Condition ($config.InstallArguments -notmatch '(?i)/controllers\s+[^<]') -Message 'Example configuration must not contain organization-specific controllers.'
+
+$temporaryConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-config-$([guid]::NewGuid().ToString('N')).psd1"
+$unsafeCleanupConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-unsafe-cleanup-$([guid]::NewGuid().ToString('N')).psd1"
+$unsafeStateConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-unsafe-state-$([guid]::NewGuid().ToString('N')).psd1"
+$unsafeTaskConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-unsafe-task-$([guid]::NewGuid().ToString('N')).psd1"
+$unsafeStatusConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-unsafe-status-$([guid]::NewGuid().ToString('N')).psd1"
+$unknownKeyConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-unknown-key-$([guid]::NewGuid().ToString('N')).psd1"
+$signatureBypassConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-signature-bypass-$([guid]::NewGuid().ToString('N')).psd1"
+$nonBooleanConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-non-boolean-$([guid]::NewGuid().ToString('N')).psd1"
+$unsafeNumericConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-unsafe-numeric-$([guid]::NewGuid().ToString('N')).psd1"
+$oversizedConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-oversized-$([guid]::NewGuid().ToString('N')).psd1"
+$configReparseRoot = Join-Path ([IO.Path]::GetTempPath()) "vda-public-config-reparse-$([guid]::NewGuid().ToString('N'))"
+$dynamicConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-dynamic-$([guid]::NewGuid().ToString('N')).psd1"
+$multiStatementConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-multistatement-$([guid]::NewGuid().ToString('N')).psd1"
+$mutableConfigSource = Join-Path ([IO.Path]::GetTempPath()) "vda-public-mutable-config-$([guid]::NewGuid().ToString('N')).psd1"
+$mutableScriptSource = Join-Path ([IO.Path]::GetTempPath()) "vda-public-mutable-script-$([guid]::NewGuid().ToString('N')).ps1"
+$invalidStateFile = Join-Path ([IO.Path]::GetTempPath()) "vda-public-invalid-state-$([guid]::NewGuid().ToString('N')).json"
+$preInitializationLog = Join-Path ([IO.Path]::GetTempPath()) "vda-public-preinit-$([guid]::NewGuid().ToString('N')).log"
+$reparseTestRoot = Join-Path ([IO.Path]::GetTempPath()) "vda-public-reparse-$([guid]::NewGuid().ToString('N'))"
+$ancestorReparseRoot = Join-Path ([IO.Path]::GetTempPath()) "vda-public-ancestor-reparse-$([guid]::NewGuid().ToString('N'))"
+$trustedArtifactRoot = Join-Path ([IO.Path]::GetTempPath()) "vda-public-trusted-artifacts-$([guid]::NewGuid().ToString('N'))"
+try {
+    $script:VdaBootstrapLog = $preInitializationLog
+    $script:VdaRuntimeInitialized = $false
+    Write-VdaBootstrapLog -Message 'must not be written before runtime initialization'
+    Assert-True -Condition (-not (Test-Path -LiteralPath $preInitializationLog)) -Message 'Bootstrap logging must not write before the fixed runtime path and ACL boundary are initialized.'
+
+    $null = New-Item -ItemType Directory -Path $trustedArtifactRoot -Force
+    $trustedScriptPath = Join-Path $trustedArtifactRoot 'VDA-Update-Orchestrator.ps1'
+    $trustedConfigPath = Join-Path $trustedArtifactRoot 'vda-update.config.psd1'
+    $trustedScriptContent = [string]$script:VdaExecutingScriptContent
+    Write-VdaTrustedTaskArtifacts `
+        -ScriptPath $trustedScriptPath `
+        -ConfigPath $trustedConfigPath `
+        -ExecutingScriptContent $trustedScriptContent `
+        -Configuration (Get-DefaultVdaConfiguration)
+    Assert-Equal -Actual ([IO.File]::ReadAllText($trustedScriptPath)) -Expected $trustedScriptContent -Message 'Staged SYSTEM script must come from captured in-memory content.'
+    $stagedTokens = $null
+    $stagedParseErrors = $null
+    [Management.Automation.Language.Parser]::ParseFile(
+        (Resolve-Path -LiteralPath $trustedScriptPath).ProviderPath,
+        [ref]$stagedTokens,
+        [ref]$stagedParseErrors
+    ) | Out-Null
+    Assert-Equal -Actual $stagedParseErrors.Count -Expected 0 -Message 'Captured in-memory SYSTEM script must remain a complete parseable script.'
+    $stagedTrustedConfig = Get-VdaConfiguration -Path $trustedConfigPath
+    Assert-Equal -Actual $stagedTrustedConfig.MaxReboots -Expected 5 -Message 'Staged SYSTEM configuration must be regenerated from the validated in-memory configuration.'
+
+    [IO.File]::WriteAllText($mutableScriptSource, $trustedScriptContent, (New-Object Text.UTF8Encoding($false)))
+    '@{ MaxReboots = 4 }' | Set-Content -LiteralPath $mutableConfigSource -Encoding UTF8
+    $validatedMutableConfiguration = Get-VdaConfiguration -Path $mutableConfigSource
+    "Write-Output 'attacker replacement'" | Set-Content -LiteralPath $mutableScriptSource -Encoding UTF8
+    '@{ MaxReboots = 10 }' | Set-Content -LiteralPath $mutableConfigSource -Encoding UTF8
+    Write-VdaTrustedTaskArtifacts `
+        -ScriptPath $trustedScriptPath `
+        -ConfigPath $trustedConfigPath `
+        -ExecutingScriptContent $trustedScriptContent `
+        -Configuration $validatedMutableConfiguration
+    Assert-True -Condition (([IO.File]::ReadAllText($trustedScriptPath)) -notmatch 'attacker replacement') -Message 'Replacing the original script path after parsing must not alter the SYSTEM script artifact.'
+    $stagedAfterSourceSwap = Get-VdaConfiguration -Path $trustedConfigPath
+    Assert-Equal -Actual $stagedAfterSourceSwap.MaxReboots -Expected 4 -Message 'Replacing the original configuration path after validation must not alter the SYSTEM configuration artifact.'
+
+    @"
+@{
+    InstallerDirectory    = 'D:\Staged-VDA'
+    InstallArguments      = '/quiet /noreboot /noresume /controllers "ddc01.example.org ddc02.example.org"'
+    StateDirectory        = 'C:\ProgramData\Citrix-VDA-Update'
+    TaskName              = 'Citrix VDA Update Orchestrator'
+    AdminStatusDirectory  = ''
+    PvsAgentDirectory     = 'C:\ProgramData\Citrix\PvsAgent'
+    MaxUninstallAttempts  = 2
+    MaxPvsCleanupAttempts = 2
+    MaxInstallAttempts    = 2
+    MaxReboots            = 4
+    ProcessTimeoutMinutes = 90
+    RebootDelaySeconds    = 60
+    NoReboot              = `$true
+}
+"@ | Set-Content -LiteralPath $temporaryConfig -Encoding UTF8
+
+    $customConfig = Get-VdaConfiguration -Path $temporaryConfig
+    Assert-Equal -Actual $customConfig.InstallerDirectory -Expected 'D:\Staged-VDA' -Message 'External configuration override.'
+    Assert-Equal -Actual $customConfig.TaskName -Expected 'Citrix VDA Update Orchestrator' -Message 'Fixed task name for collision safety.'
+    Assert-Equal -Actual $customConfig.MaxReboots -Expected 4 -Message 'External numeric configuration override.'
+    Assert-True -Condition ([bool]$customConfig.NoReboot) -Message 'External boolean configuration override.'
+
+    "@{ PvsAgentDirectory = 'C:\Not-The-Citrix-PvsAgent-Directory' }" | Set-Content -LiteralPath $unsafeCleanupConfig -Encoding UTF8
+    $unsafeCleanupRejected = $false
+    try {
+        Get-VdaConfiguration -Path $unsafeCleanupConfig | Out-Null
+    }
+    catch {
+        $unsafeCleanupRejected = $_.Exception.Message -match 'PvsAgentDirectory'
+    }
+    Assert-True -Condition $unsafeCleanupRejected -Message 'Configuration must reject a cleanup path outside the fixed PvsAgent safety boundary.'
+
+    "@{ StateDirectory = 'C:\Users\Public\VDA-Update-State' }" | Set-Content -LiteralPath $unsafeStateConfig -Encoding UTF8
+    $unsafeStateRejected = $false
+    try {
+        Get-VdaConfiguration -Path $unsafeStateConfig | Out-Null
+    }
+    catch {
+        $unsafeStateRejected = $_.Exception.Message -match 'StateDirectory'
+    }
+    Assert-True -Condition $unsafeStateRejected -Message 'Configuration must reject a state directory outside the fixed protected location.'
+
+    "@{ TaskName = 'Unrelated Existing Task' }" | Set-Content -LiteralPath $unsafeTaskConfig -Encoding UTF8
+    $unsafeTaskRejected = $false
+    try {
+        Get-VdaConfiguration -Path $unsafeTaskConfig | Out-Null
+    }
+    catch {
+        $unsafeTaskRejected = $_.Exception.Message -match 'TaskName'
+    }
+    Assert-True -Condition $unsafeTaskRejected -Message 'Configuration must reject task names that could replace unrelated scheduled tasks.'
+
+    "@{ AdminStatusDirectory = 'C:\Users\Public'; AdminStatusLogName = '..\status.log' }" | Set-Content -LiteralPath $unsafeStatusConfig -Encoding UTF8
+    $unsafeStatusRejected = $false
+    try {
+        Get-VdaConfiguration -Path $unsafeStatusConfig | Out-Null
+    }
+    catch {
+        $unsafeStatusRejected = $_.Exception.Message -match 'AdminStatusDirectory'
+    }
+    Assert-True -Condition $unsafeStatusRejected -Message 'Configuration must reject SYSTEM status output outside the protected state directory.'
+
+    "@{ UnexpectedPublicReleaseKey = 'rejected' }" | Set-Content -LiteralPath $unknownKeyConfig -Encoding UTF8
+    $unknownKeyRejected = $false
+    try {
+        Get-VdaConfiguration -Path $unknownKeyConfig | Out-Null
+    }
+    catch {
+        $unknownKeyRejected = $_.Exception.Message -match 'Unknown configuration key'
+    }
+    Assert-True -Condition $unknownKeyRejected -Message 'Configuration must reject unknown keys rather than silently accepting unreviewed behavior.'
+
+    "@{ SkipSignatureCheck = `$true }" | Set-Content -LiteralPath $signatureBypassConfig -Encoding UTF8
+    $signatureBypassRejected = $false
+    try {
+        Get-VdaConfiguration -Path $signatureBypassConfig | Out-Null
+    }
+    catch {
+        $signatureBypassRejected = $_.Exception.Message -match 'SkipSignatureCheck'
+    }
+    Assert-True -Condition $signatureBypassRejected -Message 'Public production configuration must not disable Authenticode validation.'
+
+    "@{ NoReboot = 'false' }" | Set-Content -LiteralPath $nonBooleanConfig -Encoding UTF8
+    $nonBooleanRejected = $false
+    try {
+        Get-VdaConfiguration -Path $nonBooleanConfig | Out-Null
+    }
+    catch {
+        $nonBooleanRejected = $_.Exception.Message -match 'Boolean'
+    }
+    Assert-True -Condition $nonBooleanRejected -Message 'Configuration must reject string values where a Boolean is required.'
+
+    $invalidNumericConfigurations = @(
+        @{ Key = 'MaxUninstallAttempts'; Content = "@{ MaxUninstallAttempts = '3' }" },
+        @{ Key = 'MaxPvsCleanupAttempts'; Content = '@{ MaxPvsCleanupAttempts = $true }' },
+        @{ Key = 'MaxInstallAttempts'; Content = '@{ MaxInstallAttempts = 1.5 }' },
+        @{ Key = 'MaxUninstallAttempts'; Content = '@{ MaxUninstallAttempts = 11 }' },
+        @{ Key = 'MaxPvsCleanupAttempts'; Content = '@{ MaxPvsCleanupAttempts = 11 }' },
+        @{ Key = 'MaxInstallAttempts'; Content = '@{ MaxInstallAttempts = 11 }' },
+        @{ Key = 'MaxReboots'; Content = '@{ MaxReboots = 11 }' },
+        @{ Key = 'ProcessTimeoutMinutes'; Content = '@{ ProcessTimeoutMinutes = 721 }' },
+        @{ Key = 'RebootDelaySeconds'; Content = '@{ RebootDelaySeconds = 3601 }' }
+    )
+    foreach ($invalidNumericConfiguration in $invalidNumericConfigurations) {
+        $invalidNumericConfiguration.Content | Set-Content -LiteralPath $unsafeNumericConfig -Encoding UTF8
+        $numericRejected = $false
+        try { Get-VdaConfiguration -Path $unsafeNumericConfig | Out-Null }
+        catch { $numericRejected = $_.Exception.Message -match [regex]::Escape([string]$invalidNumericConfiguration.Key) }
+        Assert-True -Condition $numericRejected -Message "Configuration must reject coercive or excessive value for $($invalidNumericConfiguration.Key)."
+    }
+
+    ('@{}' + "`n#" + ('x' * 70000)) | Set-Content -LiteralPath $oversizedConfig -Encoding UTF8
+    $oversizedConfigRejected = $false
+    try { Get-VdaConfiguration -Path $oversizedConfig | Out-Null }
+    catch { $oversizedConfigRejected = $_.Exception.Message -match 'too large' }
+    Assert-True -Condition $oversizedConfigRejected -Message 'Configuration files larger than the fail-closed size limit must be rejected.'
+
+    $null = New-Item -ItemType Directory -Path $configReparseRoot -Force
+    $configReparseTarget = Join-Path $configReparseRoot 'target.psd1'
+    $configReparseLink = Join-Path $configReparseRoot 'linked.psd1'
+    '@{}' | Set-Content -LiteralPath $configReparseTarget -Encoding UTF8
+    $null = New-Item -ItemType SymbolicLink -Path $configReparseLink -Target $configReparseTarget -ErrorAction Stop
+    $configReparseRejected = $false
+    try { Get-VdaConfiguration -Path $configReparseLink | Out-Null }
+    catch { $configReparseRejected = $_.Exception.Message -match 'regular no-follow|reparse' }
+    Assert-True -Condition $configReparseRejected -Message 'Configuration input must reject reparse-point files.'
+
+    '@{ MaxReboots = $(Get-Random) }' | Set-Content -LiteralPath $dynamicConfig -Encoding UTF8
+    $dynamicConfigRejected = $false
+    try { Get-VdaConfiguration -Path $dynamicConfig | Out-Null }
+    catch { $dynamicConfigRejected = $_.Exception.Message -match 'dynamic|unsafe' }
+    Assert-True -Condition $dynamicConfigRejected -Message 'Configuration data must reject dynamic PowerShell expressions.'
+
+    "@{ MaxReboots = 4 }`nWrite-Output 'unexpected statement'" | Set-Content -LiteralPath $multiStatementConfig -Encoding UTF8
+    $multiStatementRejected = $false
+    try { Get-VdaConfiguration -Path $multiStatementConfig | Out-Null }
+    catch { $multiStatementRejected = $_.Exception.Message -match 'exactly one literal hashtable' }
+    Assert-True -Condition $multiStatementRejected -Message 'Configuration data must reject additional PowerShell statements.'
+
+    Assert-True -Condition (Test-VdaAllowedSignerIdentity -SimpleName 'Citrix Systems, Inc.') -Message 'Exact Citrix publisher identity must be accepted.'
+    Assert-True -Condition (Test-VdaAllowedSignerIdentity -SimpleName 'Cloud Software Group, Inc.') -Message 'Exact Cloud Software Group publisher identity must be accepted.'
+    Assert-True -Condition (-not (Test-VdaAllowedSignerIdentity -SimpleName 'Unrelated Citrix Systems Support')) -Message 'Publisher substring lookalikes must be rejected.'
+
+    $trustedCacheRoots = @(
+        'C:\ProgramData\Citrix\XenDesktopSetup',
+        'C:\Program Files\Citrix\XenDesktopVdaSetup'
+    )
+    Assert-True -Condition (Test-VdaPathWithinRoots -Path 'C:\ProgramData\Citrix\XenDesktopSetup\XenDesktopVdaSetup.exe' -AllowedRoots $trustedCacheRoots) -Message 'Canonical Citrix cache launcher path must be accepted.'
+    Assert-True -Condition (-not (Test-VdaPathWithinRoots -Path 'C:\ProgramData\CitrixEvil\XenDesktopSetup\XenDesktopVdaSetup.exe' -AllowedRoots $trustedCacheRoots)) -Message 'Lexical prefix lookalike cache paths must be rejected.'
+    Assert-True -Condition (-not (Test-VdaPathWithinRoots -Path 'C:\Users\Public\XenDesktopVdaSetup.exe' -AllowedRoots $trustedCacheRoots)) -Message 'Cached launchers outside fixed Citrix roots must be rejected.'
+
+    $savedSystemRoot = $env:SystemRoot
+    $env:SystemRoot = 'C:\Windows'
+    $taskPaths = @{
+        ScriptCopy = 'C:\ProgramData\Citrix-VDA-Update\VDA-Update-Orchestrator.ps1'
+        ConfigCopy = 'C:\ProgramData\Citrix-VDA-Update\vda-update.config.psd1'
+    }
+    $taskHandoffNonce = '0123456789abcdef0123456789abcdef'
+    $taskArguments = New-VdaScheduledTaskArguments -Paths $taskPaths -HandoffNonce $taskHandoffNonce
+    $expectedTaskArguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Action Run -ConfigPath "{1}" -HandoffNonce "{2}"' -f `
+        $taskPaths.ScriptCopy, $taskPaths.ConfigCopy, $taskHandoffNonce
+    Assert-Equal -Actual $taskArguments -Expected $expectedTaskArguments -Message 'Scheduled task arguments must carry the exact nonce-bound runtime-root handoff request.'
+    $invalidHandoffNonceRejected = $false
+    try { New-VdaScheduledTaskArguments -Paths $taskPaths -HandoffNonce 'not-a-nonce' | Out-Null }
+    catch { $invalidHandoffNonceRejected = $_.Exception.Message -match 'handoff nonce' }
+    Assert-True -Condition $invalidHandoffNonceRejected -Message 'Scheduled task construction must reject malformed handoff nonces.'
+    $ownedAction = [pscustomobject]@{
+        Execute = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+        Arguments = $taskArguments
+    }
+    $ownedPrincipal = [pscustomobject]@{
+        UserId = 'SYSTEM'
+        RunLevel = 'Highest'
+        LogonType = 'ServiceAccount'
+    }
+    $ownedBootTrigger = [pscustomobject]@{
+        CimClass = [pscustomobject]@{ CimClassName = 'MSFT_TaskBootTrigger' }
+        Enabled = $true
+    }
+    $ownedPollTrigger = [pscustomobject]@{
+        CimClass = [pscustomobject]@{ CimClassName = 'MSFT_TaskTimeTrigger' }
+        Enabled = $true
+        Repetition = [pscustomobject]@{ Interval = 'PT10M'; Duration = 'P7D' }
+    }
+    $ownedSettings = [pscustomobject]@{
+        MultipleInstances = 'IgnoreNew'
+        DisallowStartIfOnBatteries = $false
+        StopIfGoingOnBatteries = $false
+        StartWhenAvailable = $true
+        ExecutionTimeLimit = 'PT4H'
+        RestartCount = 3
+        RestartInterval = 'PT5M'
+    }
+    $ownedTask = [pscustomobject]@{
+        Actions = @($ownedAction)
+        Principal = $ownedPrincipal
+        Triggers = @($ownedBootTrigger, $ownedPollTrigger)
+        Settings = $ownedSettings
+    }
+    Assert-True -Condition (Test-VdaScheduledTaskOwnership -Task $ownedTask -Paths $taskPaths) -Message 'Exact orchestrator scheduled-task identity must be recognized.'
+
+    $extraActionTask = [pscustomobject]@{
+        Actions = @($ownedAction, [pscustomobject]@{ Execute = 'C:\Windows\System32\cmd.exe'; Arguments = '/c whoami' })
+        Principal = $ownedPrincipal
+        Triggers = @($ownedBootTrigger, $ownedPollTrigger)
+        Settings = $ownedSettings
+    }
+    Assert-True -Condition (-not (Test-VdaScheduledTaskOwnership -Task $extraActionTask -Paths $taskPaths)) -Message 'A task with an additional action must never be owned or removed.'
+
+    $wrongPrincipalTask = [pscustomobject]@{
+        Actions = @($ownedAction)
+        Principal = [pscustomobject]@{ UserId = 'Users'; RunLevel = 'Highest'; LogonType = 'ServiceAccount' }
+        Triggers = @($ownedBootTrigger, $ownedPollTrigger)
+        Settings = $ownedSettings
+    }
+    Assert-True -Condition (-not (Test-VdaScheduledTaskOwnership -Task $wrongPrincipalTask -Paths $taskPaths)) -Message 'A task with an unexpected principal must never be owned or removed.'
+
+    $suffixActionTask = [pscustomobject]@{
+        Actions = @([pscustomobject]@{ Execute = $ownedAction.Execute; Arguments = $taskArguments + ' -Unexpected extra' })
+        Principal = $ownedPrincipal
+        Triggers = @($ownedBootTrigger, $ownedPollTrigger)
+        Settings = $ownedSettings
+    }
+    Assert-True -Condition (-not (Test-VdaScheduledTaskOwnership -Task $suffixActionTask -Paths $taskPaths)) -Message 'Substring-compatible but non-exact task arguments must be rejected.'
+
+    $extraTriggerTask = [pscustomobject]@{
+        Actions = @($ownedAction)
+        Principal = $ownedPrincipal
+        Triggers = @($ownedBootTrigger, $ownedPollTrigger, $ownedBootTrigger)
+        Settings = $ownedSettings
+    }
+    Assert-True -Condition (-not (Test-VdaScheduledTaskOwnership -Task $extraTriggerTask -Paths $taskPaths)) -Message 'A task with an additional trigger must never be treated as owned.'
+
+    $unsafeSettingsTask = [pscustomobject]@{
+        Actions = @($ownedAction)
+        Principal = $ownedPrincipal
+        Triggers = @($ownedBootTrigger, $ownedPollTrigger)
+        Settings = [pscustomobject]@{
+            MultipleInstances = 'Parallel'
+            DisallowStartIfOnBatteries = $false
+            StopIfGoingOnBatteries = $false
+            StartWhenAvailable = $true
+            ExecutionTimeLimit = 'PT4H'
+            RestartCount = 3
+            RestartInterval = 'PT5M'
+        }
+    }
+    Assert-True -Condition (-not (Test-VdaScheduledTaskOwnership -Task $unsafeSettingsTask -Paths $taskPaths)) -Message 'Unexpected task settings must fail ownership verification.'
+    $env:SystemRoot = $savedSystemRoot
+
+    Assert-VdaPayloadDirectory -Path 'C:\ProgramData\Citrix-VDA-Update\Payload\20260730-120000-test'
+    $unsafePayloadRejected = $false
+    try {
+        Assert-VdaPayloadDirectory -Path 'C:\ProgramData\Citrix-VDA-Update-Evil\Payload\payload.exe'
+    }
+    catch {
+        $unsafePayloadRejected = $_.Exception.Message -match 'Payload directory'
+    }
+    Assert-True -Condition $unsafePayloadRejected -Message 'Persisted installer paths must remain inside the protected payload root.'
+
+    $traversalPayloadRejected = $false
+    try {
+        Assert-VdaPayloadDirectory -Path 'C:\ProgramData\Citrix-VDA-Update\Payload\staged\..\..\..\Users\Public'
+    }
+    catch {
+        $traversalPayloadRejected = $_.Exception.Message -match 'Payload directory'
+    }
+    Assert-True -Condition $traversalPayloadRejected -Message 'Persisted installer paths containing traversal segments must not escape the protected payload root.'
+
+    $invalidState = New-VdaState
+    $invalidState['UnexpectedStateKey'] = 'must fail closed'
+    $invalidState | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $invalidStateFile -Encoding UTF8
+    $unknownStateKeyRejected = $false
+    try { Read-VdaState -Path $invalidStateFile | Out-Null }
+    catch { $unknownStateKeyRejected = $_.Exception.Message -match 'Unknown state key' }
+    Assert-True -Condition $unknownStateKeyRejected -Message 'Persistent state must reject unknown fields rather than silently accepting tampered input.'
+
+    $invalidState = New-VdaState
+    $invalidState.Remove('SchemaVersion')
+    $invalidState | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $invalidStateFile -Encoding UTF8
+    $missingStateKeyRejected = $false
+    try { Read-VdaState -Path $invalidStateFile | Out-Null }
+    catch { $missingStateKeyRejected = $_.Exception.Message -match 'missing required key' }
+    Assert-True -Condition $missingStateKeyRejected -Message 'Persistent state must reject missing required fields.'
+
+    '{not valid json' | Set-Content -LiteralPath $invalidStateFile -Encoding UTF8
+    $malformedStateRejected = $false
+    try { Read-VdaState -Path $invalidStateFile | Out-Null }
+    catch { $malformedStateRejected = $_.Exception.Message -match 'JSON is invalid' }
+    Assert-True -Condition $malformedStateRejected -Message 'Persistent state must reject malformed JSON.'
+
+    ('x' * (1MB + 1)) | Set-Content -LiteralPath $invalidStateFile -Encoding ASCII
+    $oversizedStateRejected = $false
+    try { Read-VdaState -Path $invalidStateFile | Out-Null }
+    catch { $oversizedStateRejected = $_.Exception.Message -match '1 MiB safety limit' }
+    Assert-True -Condition $oversizedStateRejected -Message 'Persistent state must reject files beyond its size limit.'
+
+    $invalidState = New-VdaState
+    $invalidState.StartedAt = 'not-an-iso-timestamp'
+    $invalidState | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $invalidStateFile -Encoding UTF8
+    $invalidTimestampRejected = $false
+    try { Read-VdaState -Path $invalidStateFile | Out-Null }
+    catch { $invalidTimestampRejected = $_.Exception.Message -match 'ISO 8601 timestamp' }
+    Assert-True -Condition $invalidTimestampRejected -Message 'Persistent state must reject invalid timestamps.'
+
+    $invalidState = New-VdaState
+    $invalidState.Phase = 'RunArbitraryPhase'
+    $invalidState | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $invalidStateFile -Encoding UTF8
+    $invalidStatePhaseRejected = $false
+    try { Read-VdaState -Path $invalidStateFile | Out-Null }
+    catch { $invalidStatePhaseRejected = $_.Exception.Message -match 'Phase' }
+    Assert-True -Condition $invalidStatePhaseRejected -Message 'Persistent state must reject unknown phases.'
+
+    $invalidState = New-VdaState
+    $invalidState.RebootCount = '0'
+    $invalidState | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $invalidStateFile -Encoding UTF8
+    $invalidStateTypeRejected = $false
+    try { Read-VdaState -Path $invalidStateFile | Out-Null }
+    catch { $invalidStateTypeRejected = $_.Exception.Message -match 'RebootCount' }
+    Assert-True -Condition $invalidStateTypeRejected -Message 'Persistent numeric state must reject string coercion.'
+
+    $invalidState = New-VdaState
+    $invalidState.InstallerPath = 'C:\ProgramData\Citrix-VDA-Update\Payload\staged\..\..\..\Users\Public\payload.exe'
+    $invalidState | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $invalidStateFile -Encoding UTF8
+    $invalidStateInstallerRejected = $false
+    try { Read-VdaState -Path $invalidStateFile | Out-Null }
+    catch { $invalidStateInstallerRejected = $_.Exception.Message -match 'InstallerPath' }
+    Assert-True -Condition $invalidStateInstallerRejected -Message 'Persistent state must reject installer paths escaping the fixed payload root.'
+
+    $null = New-Item -ItemType Directory -Path $reparseTestRoot -Force
+    $null = New-Item -ItemType Directory -Path (Join-Path $reparseTestRoot 'RegularChild') -Force
+    Assert-NoReparsePointsBelow -Path $reparseTestRoot
+    $linkTarget = Join-Path $reparseTestRoot 'LinkTarget'
+    $null = New-Item -ItemType Directory -Path $linkTarget -Force
+    $null = New-Item -ItemType SymbolicLink -Path (Join-Path $reparseTestRoot 'LinkedChild') -Target $linkTarget -ErrorAction Stop
+    $reparseRejected = $false
+    try {
+        Assert-NoReparsePointsBelow -Path $reparseTestRoot
+    }
+    catch {
+        $reparseRejected = $_.Exception.Message -match 'reparse point'
+    }
+    Assert-True -Condition $reparseRejected -Message 'Recursive cleanup guard must reject descendant reparse points.'
+
+    $null = New-Item -ItemType Directory -Path $ancestorReparseRoot -Force
+    $trustedAncestor = Join-Path $ancestorReparseRoot 'TrustedAncestor'
+    $null = New-Item -ItemType Directory -Path $trustedAncestor -Force
+    $linkedAncestor = Join-Path $ancestorReparseRoot 'LinkedAncestor'
+    $null = New-Item -ItemType SymbolicLink -Path $linkedAncestor -Target $trustedAncestor -ErrorAction Stop
+    $ancestorReparseRejected = $false
+    try {
+        Assert-NoReparsePointsInAncestors -Path (Join-Path $linkedAncestor 'Child')
+    }
+    catch {
+        $ancestorReparseRejected = $_.Exception.Message -match 'ancestor reparse point'
+    }
+    Assert-True -Condition $ancestorReparseRejected -Message 'Protected state guard must reject reparse points in parent components.'
+}
+finally {
+    Remove-Item -LiteralPath $temporaryConfig -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $unsafeCleanupConfig -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $unsafeStateConfig -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $unsafeTaskConfig -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $unsafeStatusConfig -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $unknownKeyConfig -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $signatureBypassConfig -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $nonBooleanConfig -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $unsafeNumericConfig -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $oversizedConfig -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $configReparseRoot -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $dynamicConfig -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $multiStatementConfig -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $mutableConfigSource -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $mutableScriptSource -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $invalidStateFile -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $preInitializationLog -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $reparseTestRoot -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $ancestorReparseRoot -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $trustedArtifactRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host 'Public VDA orchestrator tests passed.'

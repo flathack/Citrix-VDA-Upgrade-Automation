@@ -1,0 +1,14 @@
+# Local deployment configuration may contain internal controller and share names.
+vda-update.config.psd1
+
+# Runtime evidence
+state.json
+Logs/
+Payload/
+*.log
+*.exe
+*.msi
+
+# PowerShell editor and test artifacts
+*.clixml
+TestResults/
