@@ -194,6 +194,56 @@ function Test-VdaPathWithinRoots {
     return $false
 }
 
+function Test-VdaConfigurationLiteralExpressionAst {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [Management.Automation.Language.ExpressionAst]$Expression
+    )
+
+    if ($Expression -is [Management.Automation.Language.StringConstantExpressionAst]) {
+        return $true
+    }
+    if ($Expression -is [Management.Automation.Language.ExpandableStringExpressionAst]) {
+        return @($Expression.NestedExpressions).Count -eq 0
+    }
+    if ($Expression -is [Management.Automation.Language.ConstantExpressionAst]) {
+        return $Expression.Value -is [int]
+    }
+    if ($Expression -is [Management.Automation.Language.VariableExpressionAst]) {
+        return -not $Expression.Splatted -and
+            [string]$Expression.VariablePath.UserPath -cin @('true', 'false')
+    }
+    return $false
+}
+
+function Assert-VdaLiteralConfigurationHashtableAst {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [Management.Automation.Language.HashtableAst]$Hashtable
+    )
+
+    foreach ($pair in $Hashtable.KeyValuePairs) {
+        $keyExpression = $pair.Item1
+        $keyIsLiteral = $keyExpression -is [Management.Automation.Language.StringConstantExpressionAst] -or
+            ($keyExpression -is [Management.Automation.Language.ExpandableStringExpressionAst] -and
+                @($keyExpression.NestedExpressions).Count -eq 0)
+        if (-not $keyIsLiteral) {
+            throw 'Configuration data file contains a dynamic or unsafe hashtable key.'
+        }
+        $keyName = [string]$keyExpression.Value
+
+        $valuePipeline = $pair.Item2
+        if ($valuePipeline -isnot [Management.Automation.Language.PipelineAst] -or
+            $valuePipeline.PipelineElements.Count -ne 1 -or
+            $valuePipeline.PipelineElements[0] -isnot [Management.Automation.Language.CommandExpressionAst] -or
+            -not (Test-VdaConfigurationLiteralExpressionAst -Expression $valuePipeline.PipelineElements[0].Expression)) {
+            throw "Configuration data file key '$keyName' contains a dynamic or unsafe value expression."
+        }
+    }
+}
+
 function Read-VdaConfigurationDataFile {
     [CmdletBinding()]
     param(
@@ -264,8 +314,10 @@ function Read-VdaConfigurationDataFile {
         $pipeline.PipelineElements[0].Expression -isnot [Management.Automation.Language.HashtableAst]) {
         throw 'Configuration data file must contain exactly one literal hashtable.'
     }
+    $hashtableAst = $pipeline.PipelineElements[0].Expression
+    Assert-VdaLiteralConfigurationHashtableAst -Hashtable $hashtableAst
     try {
-        $configurationData = $pipeline.PipelineElements[0].Expression.SafeGetValue()
+        $configurationData = $hashtableAst.SafeGetValue()
     }
     catch {
         throw "Configuration data file contains a dynamic or unsafe expression: $($_.Exception.Message)"
@@ -525,10 +577,14 @@ function Get-VdaUpdatePaths {
         Root        = $Root
         LogDir      = Join-Path $Root 'Logs'
         LogFile     = Join-Path $Root 'Logs\VDA-Update-Orchestrator.log'
-        StateFile   = Join-Path $Root 'state.json'
-        ScriptCopy  = Join-Path $Root 'VDA-Update-Orchestrator.ps1'
-        ConfigCopy  = Join-Path $Root 'vda-update.config.psd1'
+        StateDir    = Join-Path $Root 'State'
+        StateFile   = Join-Path $Root 'State\state.json'
+        TaskDir     = Join-Path $Root 'Task'
+        ScriptCopy  = Join-Path $Root 'Task\VDA-Update-Orchestrator.ps1'
+        ConfigCopy  = Join-Path $Root 'Task\vda-update.config.psd1'
         HandoffDir  = Join-Path $Root 'Handoff'
+        BootstrapDir = Join-Path $Root 'Bootstrap'
+        PayloadDir  = Join-Path $Root 'Payload'
     }
 }
 
@@ -771,6 +827,72 @@ function Set-ProtectedVdaDirectoryAcl {
     }
 }
 
+function Initialize-VdaProtectedRuntimeChildDirectory {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Root,
+
+        [Parameter(Mandatory)]
+        [string]$Path,
+
+        [Parameter()]
+        [object]$RootGuard
+    )
+
+    $canonicalRoot = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+    $canonicalParent = [IO.Path]::GetFullPath((Split-Path -Parent $Path)).TrimEnd('\', '/')
+    if (-not $canonicalParent.Equals($canonicalRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Protected runtime child namespace must be an immediate child of '$canonicalRoot': $Path"
+    }
+
+    Assert-NoReparsePointsInAncestors -Path $Path
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        $null = New-Item -ItemType Directory -Path $Path -Force
+    }
+    Assert-NoReparsePointsInAncestors -Path $Path
+
+    if ($env:OS -eq 'Windows_NT') {
+        if ($null -eq $RootGuard -or $RootGuard.IsClosed -or $RootGuard.IsInvalid) {
+            throw "Retained runtime-root guard is missing while securing protected child namespace: $Path"
+        }
+
+        $childGuard = $null
+        $verificationGuard = $null
+        try {
+            try {
+                $childGuard = [VdaSecurity.NoDeletePathGuard]::OpenRuntimeRootLocked($Path)
+            }
+            catch {
+                throw "Unable to freeze protected child namespace '$Path' before trusting its ACL: $($_.Exception.Message)"
+            }
+            Assert-NoReparsePointsInAncestors -Path $Path
+            Assert-NoReparsePointsBelow -Path $Path
+            Set-ProtectedVdaDirectoryAcl -Path $Path
+            Assert-NoReparsePointsInAncestors -Path $Path
+            Assert-NoReparsePointsBelow -Path $Path
+            $verificationGuard = [VdaSecurity.NoDeletePathGuard]::OpenRuntimeRootLocked($Path)
+            $retainedIdentity = [VdaSecurity.NoDeletePathGuard]::GetIdentity($childGuard)
+            $currentIdentity = [VdaSecurity.NoDeletePathGuard]::GetIdentity($verificationGuard)
+            if (-not $retainedIdentity.Equals($currentIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Protected child namespace identity changed during initialization: '$Path'."
+            }
+        }
+        finally {
+            if ($null -ne $verificationGuard) {
+                $verificationGuard.Dispose()
+            }
+            if ($null -ne $childGuard) {
+                $childGuard.Dispose()
+            }
+        }
+        return
+    }
+
+    Assert-NoReparsePointsBelow -Path $Path
+    Set-ProtectedVdaDirectoryAcl -Path $Path
+}
+
 function Initialize-VdaUpdateDirectory {
     [CmdletBinding()]
     param(
@@ -803,14 +925,14 @@ function Initialize-VdaUpdateDirectory {
             }
         }
 
-        foreach ($directory in @($paths.Root, $paths.LogDir)) {
-            Assert-NoReparsePointsInAncestors -Path $directory
-            if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
-                $null = New-Item -Path $directory -ItemType Directory -Force
-            }
-            Assert-NoReparsePointsInAncestors -Path $directory
-            Assert-NoReparsePointsBelow -Path $directory
-            Set-ProtectedVdaDirectoryAcl -Path $directory
+        Assert-NoReparsePointsInAncestors -Path $paths.Root
+        Assert-NoReparsePointsBelow -Path $paths.Root
+        Set-ProtectedVdaDirectoryAcl -Path $paths.Root
+        foreach ($directory in @($paths.LogDir, $paths.StateDir, $paths.TaskDir, $paths.HandoffDir, $paths.BootstrapDir, $paths.PayloadDir)) {
+            Initialize-VdaProtectedRuntimeChildDirectory `
+                -Root $paths.Root `
+                -Path $directory `
+                -RootGuard $candidateRootGuard
         }
 
         if ($null -ne $candidateRootGuard) {
@@ -1003,6 +1125,69 @@ function Write-VdaTaskHandoffAcknowledgement {
     }
 }
 
+function Get-VdaScheduledTaskByExactName {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+
+    # Enumerating with ErrorAction Stop distinguishes a clean absence from a
+    # scheduler/CIM failure without relying on localized "not found" text.
+    $matches = @(
+        Get-ScheduledTask -ErrorAction Stop |
+            Where-Object {
+                [string]$_.TaskName -ceq $Name -and
+                [string]$_.TaskPath -ceq '\'
+            }
+    )
+    if ($matches.Count -gt 1) {
+        throw "Multiple root scheduled tasks unexpectedly matched the exact name '$Name'."
+    }
+    if ($matches.Count -eq 0) {
+        return $null
+    }
+    return $matches[0]
+}
+
+function Test-VdaScheduledTaskDisabled {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object]$Task
+    )
+
+    $enabledProperty = $Task.Settings.PSObject.Properties['Enabled']
+    if ($null -ne $enabledProperty) {
+        return (-not [bool]$enabledProperty.Value)
+    }
+    return ([string]$Task.State -eq 'Disabled')
+}
+
+function Assert-VdaScheduledTaskHandoffOwnership {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [object]$Task,
+
+        [Parameter(Mandatory)]
+        [string]$TaskName,
+
+        [Parameter(Mandatory)]
+        [hashtable]$Paths,
+
+        [Parameter(Mandatory)]
+        [string]$HandoffNonce
+    )
+
+    $expectedArguments = New-VdaScheduledTaskArguments -Paths $Paths -HandoffNonce $HandoffNonce
+    if (-not (Test-VdaScheduledTaskOwnership -Task $Task -Paths $Paths) -or
+        @($Task.Actions).Count -ne 1 -or
+        [string]$Task.Actions[0].Arguments -cne $expectedArguments) {
+        throw "Scheduled task '$TaskName' changed identity during the protected handoff; refusing to alter an unowned task."
+    }
+}
+
 function Stop-VdaScheduledTaskAfterFailedHandoff {
     [CmdletBinding()]
     param(
@@ -1016,24 +1201,70 @@ function Stop-VdaScheduledTaskAfterFailedHandoff {
         [string]$HandoffNonce
     )
 
-    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $task = Get-VdaScheduledTaskByExactName -Name $TaskName
     if ($null -eq $task) {
         return
     }
-    $expectedArguments = New-VdaScheduledTaskArguments -Paths $Paths -HandoffNonce $HandoffNonce
-    if (-not (Test-VdaScheduledTaskOwnership -Task $task -Paths $Paths) -or
-        @($task.Actions).Count -ne 1 -or
-        [string]$task.Actions[0].Arguments -cne $expectedArguments) {
-        throw "Scheduled task '$TaskName' changed identity during the protected handoff; refusing to stop an unowned task."
-    }
+    Assert-VdaScheduledTaskHandoffOwnership `
+        -Task $task `
+        -TaskName $TaskName `
+        -Paths $Paths `
+        -HandoffNonce $HandoffNonce
 
+    # Prevent startup/repeating triggers from creating a fresh path-resolving
+    # process before the caller can release its retained Task namespace guard.
+    Disable-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Out-Null
+    $task = Get-VdaScheduledTaskByExactName -Name $TaskName
+    if ($null -eq $task) {
+        return
+    }
+    Assert-VdaScheduledTaskHandoffOwnership `
+        -Task $task `
+        -TaskName $TaskName `
+        -Paths $Paths `
+        -HandoffNonce $HandoffNonce
+
+    # Stop is deliberately unconditional. Disabling can expose Disabled state
+    # while an already-started instance is still winding down; this cmdlet is
+    # idempotent when no instance remains.
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    $stopDeadline = [DateTime]::UtcNow.AddSeconds(30)
     while ($true) {
-        $currentTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-        if ($null -eq $currentTask -or [string]$currentTask.State -notin @('Running', 'Queued')) {
+        $currentTask = Get-VdaScheduledTaskByExactName -Name $TaskName
+        if ($null -eq $currentTask) {
             return
         }
+        Assert-VdaScheduledTaskHandoffOwnership `
+            -Task $currentTask `
+            -TaskName $TaskName `
+            -Paths $Paths `
+            -HandoffNonce $HandoffNonce
+        if ([string]$currentTask.State -notin @('Running', 'Queued')) {
+            break
+        }
+        if ([DateTime]::UtcNow -ge $stopDeadline) {
+            throw "Timed out stopping disabled owned scheduled task '$TaskName' during protected handoff cleanup."
+        }
         Start-Sleep -Milliseconds 100
+    }
+
+    Disable-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Out-Null
+    $disabledTask = Get-VdaScheduledTaskByExactName -Name $TaskName
+    if ($null -eq $disabledTask) {
+        return
+    }
+    Assert-VdaScheduledTaskHandoffOwnership `
+        -Task $disabledTask `
+        -TaskName $TaskName `
+        -Paths $Paths `
+        -HandoffNonce $HandoffNonce
+    if (-not (Test-VdaScheduledTaskDisabled -Task $disabledTask)) {
+        throw "Owned scheduled task '$TaskName' did not reach Disabled state during protected handoff cleanup."
+    }
+
+    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+    if ($null -ne (Get-VdaScheduledTaskByExactName -Name $TaskName)) {
+        throw "Owned scheduled task '$TaskName' remained registered after protected handoff cleanup."
     }
 }
 
@@ -1082,7 +1313,9 @@ function Wait-VdaScheduledTaskHandoff {
                     [string]$acknowledgement.SystemSid -ne 'S-1-5-18') {
                     throw 'Scheduled-task handoff acknowledgement does not match the guarded SYSTEM child contract.'
                 }
-                Write-VdaLog -Message "SYSTEM-Aufgabe hat den geschuetzten Laufzeitpfad uebernommen. ChildPID=$($acknowledgement.ProcessId)."
+                Write-VdaLog `
+                    -Message "SYSTEM-Aufgabe hat den geschuetzten Laufzeitpfad uebernommen. ChildPID=$($acknowledgement.ProcessId)." `
+                    -LogFile $Paths.LogFile
                 return
             }
             Start-Sleep -Milliseconds 100
@@ -1095,7 +1328,134 @@ function Wait-VdaScheduledTaskHandoff {
             -TaskName $TaskName `
             -Paths $Paths `
             -HandoffNonce $HandoffNonce
-        throw "$handoffError The owned task was stopped before releasing the parent runtime-root guard."
+        throw "$handoffError The owned task was disabled, stopped, and unregistered before releasing the parent runtime-root guard."
+    }
+}
+
+function Register-VdaScheduledTaskWithProtectedHandoff {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$TaskName,
+
+        [Parameter(Mandatory)]
+        [object]$TaskDefinition,
+
+        [Parameter(Mandatory)]
+        [hashtable]$Paths,
+
+        [Parameter(Mandatory)]
+        [string]$HandoffNonce,
+
+        [Parameter(Mandatory)]
+        [Microsoft.Win32.SafeHandles.SafeFileHandle]$TaskNamespaceGuard,
+
+        [Parameter(Mandatory)]
+        [AllowEmptyCollection()]
+        [string[]]$LogMessages
+    )
+
+    Assert-VdaRuntimeRootGuardHeld
+    Assert-VdaTaskHandoffNonce -HandoffNonce $HandoffNonce
+
+    $registered = $false
+    try {
+        Register-ScheduledTask -TaskName $TaskName -InputObject $TaskDefinition -ErrorAction Stop | Out-Null
+        $registered = $true
+
+        foreach ($logMessage in $LogMessages) {
+            Write-VdaLog -Message $logMessage -LogFile $Paths.LogFile
+        }
+
+        Start-VdaScheduledTaskWithHandoff `
+            -TaskName $TaskName `
+            -Paths $Paths `
+            -HandoffNonce $HandoffNonce `
+            -TaskNamespaceGuard $TaskNamespaceGuard
+    }
+    catch {
+        $operationError = $_.Exception.Message
+        if (-not $registered) {
+            $inspection = Get-VdaScheduledTaskByExactName -Name $TaskName
+            if ($null -ne $inspection) {
+                try {
+                    Stop-VdaScheduledTaskAfterFailedHandoff `
+                        -TaskName $TaskName `
+                        -Paths $Paths `
+                        -HandoffNonce $HandoffNonce
+                }
+                catch {
+                    throw "$operationError Protected owned-task cleanup also failed before Task namespace guard release: $($_.Exception.Message)"
+                }
+            }
+            throw "$operationError No owned scheduled task remains; the protected registration was rejected before the Task namespace guard was released."
+        }
+        try {
+            Stop-VdaScheduledTaskAfterFailedHandoff `
+                -TaskName $TaskName `
+                -Paths $Paths `
+                -HandoffNonce $HandoffNonce
+        }
+        catch {
+            throw "$operationError Protected post-registration cleanup also failed before Task namespace guard release: $($_.Exception.Message)"
+        }
+        throw "$operationError The owned task was disabled, stopped, and unregistered before releasing the Task namespace guard."
+    }
+}
+
+function Start-VdaScheduledTaskWithHandoff {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$TaskName,
+
+        [Parameter(Mandatory)]
+        [hashtable]$Paths,
+
+        [Parameter(Mandatory)]
+        [string]$HandoffNonce,
+
+        [Parameter(Mandatory)]
+        [Microsoft.Win32.SafeHandles.SafeFileHandle]$TaskNamespaceGuard
+    )
+
+    Assert-VdaTaskHandoffNonce -HandoffNonce $HandoffNonce
+    Assert-VdaRuntimeRootGuardHeld
+    $verificationGuard = $null
+    try {
+        $verificationGuard = [VdaSecurity.NoDeletePathGuard]::OpenRuntimeRootLocked($Paths.TaskDir)
+        $retainedIdentity = [VdaSecurity.NoDeletePathGuard]::GetIdentity($TaskNamespaceGuard)
+        $currentIdentity = [VdaSecurity.NoDeletePathGuard]::GetIdentity($verificationGuard)
+        if (-not $retainedIdentity.Equals($currentIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Retained Task namespace identity changed before scheduled-task start: '$($Paths.TaskDir)'."
+        }
+    }
+    finally {
+        if ($null -ne $verificationGuard) {
+            $verificationGuard.Dispose()
+        }
+    }
+
+    try {
+        Assert-VdaRuntimeRootGuardHeld
+        Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+        Wait-VdaScheduledTaskHandoff `
+            -TaskName $TaskName `
+            -Paths $Paths `
+            -HandoffNonce $HandoffNonce
+    }
+    catch {
+        $startOrHandoffError = $_.Exception.Message
+        try {
+            Stop-VdaScheduledTaskAfterFailedHandoff `
+                -TaskName $TaskName `
+                -Paths $Paths `
+                -HandoffNonce $HandoffNonce
+        }
+        catch {
+            throw "$startOrHandoffError Protected owned-task cleanup also failed before Task namespace guard release: $($_.Exception.Message)"
+        }
+        throw "$startOrHandoffError The owned task was disabled, stopped, and unregistered before releasing the Task namespace guard."
     }
 }
 
@@ -1418,6 +1778,27 @@ function Get-InstalledVda {
     )[0]
 }
 
+function Assert-VdaBrokerAgentRunning {
+    [CmdletBinding()]
+    param()
+
+    try {
+        $brokerService = Get-Service -Name 'BrokerAgent' -ErrorAction Stop
+    }
+    catch {
+        throw "Citrix Desktop Service (BrokerAgent) wurde nicht gefunden oder konnte nicht gelesen werden: $($_.Exception.Message)"
+    }
+    if ($brokerService.Status -ne 'Running') {
+        Write-VdaLog -Level WARN -Message 'Citrix Desktop Service ist nicht gestartet; Startversuch.'
+        Start-Service -Name 'BrokerAgent' -ErrorAction Stop
+        $brokerService.WaitForStatus('Running', (New-TimeSpan -Seconds 30))
+        $brokerService.Refresh()
+    }
+    if ($brokerService.Status -ne 'Running') {
+        throw "Citrix Desktop Service (BrokerAgent) ist nach dem Startversuch nicht im Zustand Running: $($brokerService.Status)"
+    }
+}
+
 function Test-VdaAllowedSignerIdentity {
     [CmdletBinding()]
     param(
@@ -1554,27 +1935,40 @@ function Copy-VdaInstallerToState {
     }
 
     Assert-ExpectedVdaStateDirectory -Path $StateDirectory
-    $payloadRoot = Join-Path $StateDirectory 'Payload'
+    Assert-VdaRuntimeRootGuardHeld
+    $paths = Get-VdaUpdatePaths -Root $StateDirectory
+    $payloadRoot = $paths.PayloadDir
     Assert-NoReparsePointsInAncestors -Path $payloadRoot
-    if (-not (Test-Path -LiteralPath $payloadRoot)) {
-        $null = New-Item -Path $payloadRoot -ItemType Directory -Force
+    if (-not (Test-Path -LiteralPath $payloadRoot -PathType Container)) {
+        throw "Protected payload namespace is missing: $payloadRoot"
     }
     Assert-NoReparsePointsInAncestors -Path $payloadRoot
     Assert-NoReparsePointsBelow -Path $payloadRoot
-    Set-ProtectedVdaDirectoryAcl -Path $payloadRoot
+    Assert-VdaFileSystemObjectAclProtected -Path $payloadRoot
 
-    # Eindeutiger Ordner pro Lauf: keine rekursive Loeschung eines alten
-    # Payloads erforderlich und Support-Artefakte bleiben nachvollziehbar.
-    $stagedDirectory = Join-Path $payloadRoot ((Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N'))
-    $null = New-Item -Path $stagedDirectory -ItemType Directory -Force
-    Assert-VdaPayloadDirectory -Path $stagedDirectory
-    Assert-NoReparsePointsInAncestors -Path $stagedDirectory
-    Assert-NoReparsePointsBelow -Path $stagedDirectory
-    Set-ProtectedVdaDirectoryAcl -Path $stagedDirectory
+    Initialize-VdaNativePathGuard
+    $payloadNamespaceGuard = $null
+    try {
+        $payloadNamespaceGuard = [VdaSecurity.NoDeletePathGuard]::OpenRuntimeRootLocked($payloadRoot)
 
-    Copy-Item -LiteralPath $SourceInstallerPath -Destination $stagedDirectory -Force
+        # Eindeutiger Ordner pro Lauf: keine rekursive Loeschung eines alten
+        # Payloads erforderlich und Support-Artefakte bleiben nachvollziehbar.
+        $stagedDirectory = Join-Path $payloadRoot ((Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N'))
+        $null = New-Item -Path $stagedDirectory -ItemType Directory -Force
+        Assert-VdaPayloadDirectory -Path $stagedDirectory
+        Assert-NoReparsePointsInAncestors -Path $stagedDirectory
+        Assert-NoReparsePointsBelow -Path $stagedDirectory
+        Set-ProtectedVdaDirectoryAcl -Path $stagedDirectory
 
-    return $stagedDirectory
+        Copy-Item -LiteralPath $SourceInstallerPath -Destination $stagedDirectory -Force
+
+        return $stagedDirectory
+    }
+    finally {
+        if ($null -ne $payloadNamespaceGuard) {
+            $payloadNamespaceGuard.Dispose()
+        }
+    }
 }
 
 function Assert-VdaFileSystemObjectAclProtected {
@@ -1626,6 +2020,80 @@ function Assert-VdaFileSystemObjectAclProtected {
     }
 }
 
+function Close-VdaHandleCollection {
+    [CmdletBinding()]
+    param(
+        [Parameter()]
+        [object]$Handles
+    )
+
+    if ($null -eq $Handles) {
+        return
+    }
+    if ($null -ne $Handles.PSObject.Properties['Count']) {
+        for ($index = [int]$Handles.Count - 1; $index -ge 0; $index--) {
+            $handle = $Handles[$index]
+            if ($null -ne $handle) {
+                $handle.Dispose()
+            }
+        }
+        return
+    }
+    if ($null -ne $Handles) {
+        $Handles.Dispose()
+    }
+}
+
+function New-VdaRetainedDirectoryChain {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$DirectoryPath
+    )
+
+    if ($env:OS -ne 'Windows_NT') {
+        throw 'Retained directory-chain validation is available only on Windows.'
+    }
+    Initialize-VdaNativePathGuard
+    $canonicalDirectory = ConvertTo-CanonicalWindowsPath -Path $DirectoryPath
+    $volumeRoot = [IO.Path]::GetPathRoot($canonicalDirectory)
+    if ([string]::IsNullOrWhiteSpace($volumeRoot)) {
+        throw "Directory chain has no volume root: '$DirectoryPath'."
+    }
+    $relativePath = $canonicalDirectory.Substring($volumeRoot.Length).Trim('\', '/')
+    $segments = @($relativePath -split '[\\/]' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($segments.Count -eq 0) {
+        throw "Refusing to lease a volume root as a directory chain: '$canonicalDirectory'."
+    }
+
+    $guards = New-Object System.Collections.Generic.List[object]
+    try {
+        $currentPath = $volumeRoot.TrimEnd('\', '/')
+        foreach ($segment in $segments) {
+            if ($currentPath.EndsWith(':', [StringComparison]::Ordinal)) {
+                $currentPath = "$currentPath\$segment"
+            }
+            else {
+                $currentPath = Join-Path $currentPath $segment
+            }
+            if (-not (Test-Path -LiteralPath $currentPath -PathType Container)) {
+                throw "Directory-chain component is missing or not a directory: '$currentPath'."
+            }
+            $guard = [VdaSecurity.NoDeletePathGuard]::OpenRuntimeRootLocked($currentPath)
+            $null = $guards.Add($guard)
+            $item = Get-Item -LiteralPath $currentPath -Force -ErrorAction Stop
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Directory-chain component is a reparse point: '$currentPath'."
+            }
+        }
+        return ,$guards
+    }
+    catch {
+        Close-VdaHandleCollection -Handles $guards
+        throw "Unable to freeze retained no-follow directory chain '$canonicalDirectory': $($_.Exception.Message)"
+    }
+}
+
 function Assert-VdaTrustedExecutable {
     [CmdletBinding()]
     param(
@@ -1643,15 +2111,6 @@ function Assert-VdaTrustedExecutable {
         throw "Executable is outside the allowed executable roots: '$Path'."
     }
     $canonicalPath = [IO.Path]::GetFullPath($Path)
-    Assert-NoReparsePointsInAncestors -Path $canonicalPath
-    $item = Get-Item -LiteralPath $canonicalPath -Force -ErrorAction Stop
-    if (-not ($item -is [IO.FileInfo])) {
-        throw "Executable path is not a regular file: '$canonicalPath'."
-    }
-    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "Executable must not be a reparse point: '$canonicalPath'."
-    }
-
     $matchingRoot = @(
         $AllowedRoots |
             Where-Object { Test-VdaPathWithinRoots -Path $canonicalPath -AllowedRoots @($_) } |
@@ -1661,62 +2120,107 @@ function Assert-VdaTrustedExecutable {
     if ([string]::IsNullOrWhiteSpace($rootParent)) {
         throw "Executable root has no verifiable parent: '$matchingRoot'."
     }
-    $rootParentAcl = Get-Acl -LiteralPath $rootParent -ErrorAction Stop
-    $allowedRootParentOwners = @('S-1-5-18', 'S-1-5-32-544')
+    $directoryGuards = $null
+    $fileGuard = $null
     try {
-        $rootParentOwnerSid = ([Security.Principal.NTAccount]$rootParentAcl.Owner).Translate(
-            [Security.Principal.SecurityIdentifier]
-        ).Value
-    }
-    catch {
-        $rootParentOwnerSid = [string]$rootParentAcl.Owner
-    }
-    if ($rootParentOwnerSid -notin $allowedRootParentOwners) {
-        throw "Executable root parent has an untrusted owner and can replace the root: '$rootParent' (Owner='$rootParentOwnerSid')."
-    }
-    $rootParentRules = $rootParentAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-    foreach ($rule in $rootParentRules) {
-        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) {
-            continue
+        $directoryGuards = New-VdaRetainedDirectoryChain -DirectoryPath (Split-Path -Parent $canonicalPath)
+        Assert-NoReparsePointsInAncestors -Path $canonicalPath
+        $fileGuard = [VdaSecurity.NoDeletePathGuard]::OpenReadLocked($canonicalPath)
+        $item = Get-Item -LiteralPath $canonicalPath -Force -ErrorAction Stop
+        if (-not ($item -is [IO.FileInfo])) {
+            throw "Executable path is not a regular file: '$canonicalPath'."
         }
-        $sid = [string]$rule.IdentityReference.Value
-        if ($sid -notin $allowedRootParentOwners -and
-            ($rule.FileSystemRights -band [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles) -ne 0) {
-            throw "Executable root parent allows an untrusted principal to replace the root: '$rootParent' (SID='$sid', Rights='$($rule.FileSystemRights)')."
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Executable must not be a reparse point: '$canonicalPath'."
         }
-    }
-    $current = $item
-    while ($null -ne $current) {
-        Assert-VdaFileSystemObjectAclProtected -Path $current.FullName
-        if ((ConvertTo-CanonicalWindowsPath -Path $current.FullName).Equals(
-                (ConvertTo-CanonicalWindowsPath -Path $matchingRoot),
-                [StringComparison]::OrdinalIgnoreCase)) {
-            break
-        }
-        if ($current -is [IO.FileInfo]) {
-            $current = $current.Directory
-        }
-        else {
-            $current = $current.Parent
-        }
-    }
-    if ($null -eq $current) {
-        throw "Executable ACL walk escaped its allowed root: '$canonicalPath'."
-    }
 
-    $signature = Get-AuthenticodeSignature -LiteralPath $canonicalPath
-    if ($signature.Status -ne [Management.Automation.SignatureStatus]::Valid -or
-        $null -eq $signature.SignerCertificate) {
-        throw "Authenticode signature of cached executable is not valid: '$canonicalPath' ($($signature.Status))."
+        $rootParentAcl = Get-Acl -LiteralPath $rootParent -ErrorAction Stop
+        $allowedRootParentOwners = @('S-1-5-18', 'S-1-5-32-544')
+        try {
+            $rootParentOwnerSid = ([Security.Principal.NTAccount]$rootParentAcl.Owner).Translate(
+                [Security.Principal.SecurityIdentifier]
+            ).Value
+        }
+        catch {
+            $rootParentOwnerSid = [string]$rootParentAcl.Owner
+        }
+        if ($rootParentOwnerSid -notin $allowedRootParentOwners) {
+            throw "Executable root parent has an untrusted owner and can replace the root: '$rootParent' (Owner='$rootParentOwnerSid')."
+        }
+        $rootParentDangerousRights = [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+            [Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+            [Security.AccessControl.FileSystemRights]::TakeOwnership
+        $rootParentRules = $rootParentAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        foreach ($rule in $rootParentRules) {
+            if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) {
+                continue
+            }
+            $sid = [string]$rule.IdentityReference.Value
+            if ($sid -notin $allowedRootParentOwners -and
+                ($rule.FileSystemRights -band $rootParentDangerousRights) -ne 0) {
+                throw "Executable root parent allows an untrusted principal to replace the root or escalate permissions/ownership: '$rootParent' (SID='$sid', Rights='$($rule.FileSystemRights)')."
+            }
+        }
+        $current = $item
+        while ($null -ne $current) {
+            Assert-VdaFileSystemObjectAclProtected -Path $current.FullName
+            if ((ConvertTo-CanonicalWindowsPath -Path $current.FullName).Equals(
+                    (ConvertTo-CanonicalWindowsPath -Path $matchingRoot),
+                    [StringComparison]::OrdinalIgnoreCase)) {
+                break
+            }
+            if ($current -is [IO.FileInfo]) {
+                $current = $current.Directory
+            }
+            else {
+                $current = $current.Parent
+            }
+        }
+        if ($null -eq $current) {
+            throw "Executable ACL walk escaped its allowed root: '$canonicalPath'."
+        }
+
+        $signature = Get-AuthenticodeSignature -LiteralPath $canonicalPath
+        if ($signature.Status -ne [Management.Automation.SignatureStatus]::Valid -or
+            $null -eq $signature.SignerCertificate) {
+            throw "Authenticode signature of cached executable is not valid: '$canonicalPath' ($($signature.Status))."
+        }
+        $simpleName = [string]$signature.SignerCertificate.GetNameInfo(
+            [Security.Cryptography.X509Certificates.X509NameType]::SimpleName,
+            $false
+        )
+        if ($simpleName -notin $AllowedSignerSimpleNames) {
+            throw "Cached executable publisher is not allowed: '$simpleName'."
+        }
+        $lease = [pscustomobject]@{
+            Path      = $canonicalPath
+            FileGuard = $fileGuard
+        }
+        $fileGuard = $null
+        return $lease
     }
-    $simpleName = [string]$signature.SignerCertificate.GetNameInfo(
-        [Security.Cryptography.X509Certificates.X509NameType]::SimpleName,
-        $false
+    finally {
+        Close-VdaHandleCollection -Handles $directoryGuards
+        if ($null -ne $fileGuard) {
+            $fileGuard.Dispose()
+        }
+    }
+}
+
+function Close-VdaTrustedExecutableLease {
+    [CmdletBinding()]
+    param(
+        [Parameter()]
+        [object]$Lease
     )
-    if ($simpleName -notin $AllowedSignerSimpleNames) {
-        throw "Cached executable publisher is not allowed: '$simpleName'."
+
+    if ($null -eq $Lease) {
+        return
     }
-    return $canonicalPath
+    $fileGuardProperty = $Lease.PSObject.Properties['FileGuard']
+    if ($null -ne $fileGuardProperty -and $null -ne $fileGuardProperty.Value) {
+        $fileGuardProperty.Value.Dispose()
+    }
 }
 
 function Assert-VdaTrustedCitrixExecutable {
@@ -2169,6 +2673,16 @@ namespace VdaSecurity
 
         public static SafeFileHandle OpenRuntimeRootLocked(string path)
         {
+            // Probe first whether a pre-existing WRITE_DAC / WRITE_OWNER capability
+            // is open against the namespace. Doing so with FILE_SHARE_NONE means
+            // any hostile DACL-control handle conflicts with ERROR_SHARING_VIOLATION
+            // and the entire runtime initialization fails closed before the
+            // namespace is trusted. The probe is closed immediately; the
+            // namespace-freezing guard below uses FILE_SHARE_READ so legitimate
+            // child reads, including the SYSTEM child's command-line resolution,
+            // continue to succeed.
+            AcquireRootDaclControl(path);
+
             SafeFileHandle handle = CreateFileW(
                 path,
                 FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
@@ -2201,6 +2715,25 @@ namespace VdaSecurity
                 throw new InvalidOperationException("Protected runtime root must not be a reparse point.");
             }
             return handle;
+        }
+
+        public static void AcquireRootDaclControl(string path)
+        {
+            SafeFileHandle handle = CreateFileW(
+                path,
+                READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                0,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                IntPtr.Zero);
+            if (handle.IsInvalid)
+            {
+                int error = Marshal.GetLastWin32Error();
+                handle.Dispose();
+                throw new Win32Exception(error, "Unable to acquire the protected DACL control for the runtime root namespace; a pre-existing WRITE_DAC or WRITE_OWNER capability is open.");
+            }
+            handle.Dispose();
         }
 
         public static SafeFileHandle OpenCleanupLocked(string path)
@@ -2545,10 +3078,12 @@ function Remove-PvsAgentRemnants {
         throw "PvsAgent-Cleanup verweigert unsicheren Pfad: '$resolvedPath'. Erlaubt ist nur '$expectedPath'."
     }
 
-    if (-not (Test-Path -LiteralPath $resolvedPath)) {
-        Write-VdaLog -Message "Kein PvsAgent-Restordner vorhanden: $resolvedPath"
-        return
-    }
+    $ancestryGuards = New-VdaRetainedDirectoryChain -DirectoryPath (Split-Path -Parent $resolvedPath)
+    try {
+        if (-not (Test-Path -LiteralPath $resolvedPath)) {
+            Write-VdaLog -Message "Kein PvsAgent-Restordner vorhanden: $resolvedPath"
+            return
+        }
 
     $directoryItem = Get-Item -LiteralPath $resolvedPath -Force
     if (($directoryItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -2606,7 +3141,11 @@ function Remove-PvsAgentRemnants {
         throw "PvsAgent-Restordner ist nach dem Loeschversuch weiterhin vorhanden: $resolvedPath"
     }
 
-    Write-VdaLog -Message "PvsAgent-Restordner erfolgreich entfernt: $resolvedPath"
+        Write-VdaLog -Message "PvsAgent-Restordner erfolgreich entfernt: $resolvedPath"
+    }
+    finally {
+        Close-VdaHandleCollection -Handles $ancestryGuards
+    }
 }
 
 function Add-RequiredInstallArguments {
@@ -2996,15 +3535,26 @@ function Disable-VdaTask {
         [string]$Name
     )
 
-    $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
-    if ($null -ne $task) {
-        $paths = Get-VdaUpdatePaths -Root ([string]$script:VdaConfiguration.StateDirectory)
-        if (Test-VdaScheduledTaskOwnership -Task $task -Paths $paths) {
-            Disable-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue | Out-Null
-        }
-        else {
-            Write-VdaLog -Level WARN -Message "Geplante Aufgabe '$Name' wird nicht deaktiviert, weil sie nicht dem geschuetzten Orchestrator-Aktionsprofil entspricht."
-        }
+    $task = Get-VdaScheduledTaskByExactName -Name $Name
+    if ($null -eq $task) {
+        return
+    }
+
+    $paths = Get-VdaUpdatePaths -Root ([string]$script:VdaConfiguration.StateDirectory)
+    if (-not (Test-VdaScheduledTaskOwnership -Task $task -Paths $paths)) {
+        throw "Scheduled task '$Name' does not match the protected orchestrator action and cannot be safely disabled."
+    }
+
+    Disable-ScheduledTask -TaskName $Name -ErrorAction Stop | Out-Null
+    $disabledTask = Get-VdaScheduledTaskByExactName -Name $Name
+    if ($null -eq $disabledTask) {
+        return
+    }
+    if (-not (Test-VdaScheduledTaskOwnership -Task $disabledTask -Paths $paths)) {
+        throw "Scheduled task '$Name' changed identity while its terminal state was being secured."
+    }
+    if (-not (Test-VdaScheduledTaskDisabled -Task $disabledTask)) {
+        throw "Scheduled task '$Name' remained enabled after terminal-state cleanup."
     }
 }
 
@@ -3192,20 +3742,34 @@ function Install-VdaUpdateTask {
         -Directory $stagedDirectory `
         -InstallArguments ([string]$config.InstallArguments)
 
-    foreach ($artifact in @($paths.ScriptCopy, $paths.ConfigCopy)) {
-        if (Test-Path -LiteralPath $artifact) {
-            $existingArtifact = Get-Item -LiteralPath $artifact -Force -ErrorAction Stop
-            if (($existingArtifact.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-                throw "Refusing to replace reparse-point task artifact: $($existingArtifact.FullName)"
+    $taskNamespaceGuard = $null
+    try {
+        foreach ($artifact in @($paths.ScriptCopy, $paths.ConfigCopy)) {
+            if (Test-Path -LiteralPath $artifact) {
+                $existingArtifact = Get-Item -LiteralPath $artifact -Force -ErrorAction Stop
+                if (-not ($existingArtifact -is [IO.FileInfo]) -or
+                    ($existingArtifact.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw "Refusing to replace a non-regular or reparse-point task artifact: $($existingArtifact.FullName)"
+                }
+                Remove-Item -LiteralPath $artifact -Force -ErrorAction Stop
             }
-            Remove-Item -LiteralPath $artifact -Force -ErrorAction Stop
         }
-    }
-    Write-VdaTrustedTaskArtifacts `
-        -ScriptPath $paths.ScriptCopy `
-        -ConfigPath $paths.ConfigCopy `
-        -ExecutingScriptContent $ExecutingScriptContent `
-        -Configuration $Configuration
+        try {
+            $taskNamespaceGuard = [VdaSecurity.NoDeletePathGuard]::OpenRuntimeRootLocked($paths.TaskDir)
+        }
+        catch {
+            throw "Unable to retain the protected Task namespace through SYSTEM child binding: $($_.Exception.Message)"
+        }
+        foreach ($artifact in @($paths.ScriptCopy, $paths.ConfigCopy)) {
+            if (Test-Path -LiteralPath $artifact) {
+                throw "Task artifact path reappeared after namespace binding: $artifact"
+            }
+        }
+        Write-VdaTrustedTaskArtifacts `
+            -ScriptPath $paths.ScriptCopy `
+            -ConfigPath $paths.ConfigCopy `
+            -ExecutingScriptContent $ExecutingScriptContent `
+            -Configuration $Configuration
     foreach ($artifact in @($paths.ScriptCopy, $paths.ConfigCopy)) {
         $copiedArtifact = Get-Item -LiteralPath $artifact -Force -ErrorAction Stop
         if (($copiedArtifact.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -3253,21 +3817,30 @@ function Install-VdaUpdateTask {
         -RestartInterval (New-TimeSpan -Minutes 5)
     $task = New-ScheduledTask -Action $taskAction -Trigger @($startupTrigger, $pollTrigger) -Principal $principal -Settings $settings
 
-    if ($null -ne (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
+    if ($null -ne (Get-VdaScheduledTaskByExactName -Name $TaskName)) {
         throw "Scheduled task '$TaskName' already exists. Refusing to replace it; inspect it and use Action RemoveTask only if it belongs to this orchestrator."
     }
     Assert-VdaRuntimeRootGuardHeld
-    Register-ScheduledTask -TaskName $TaskName -InputObject $task | Out-Null
-    Write-VdaLog -Message "SYSTEM-Aufgabe registriert: $TaskName"
-    Write-VdaLog -Message "Vorab gepruefter Quell-Installer: $($sourcePayload.InstallerPath)"
-    Write-VdaLog -Message "Persistenter Payload: $stagedDirectory"
-    Write-VdaLog -Message "Verwendeter Installer: $($payload.InstallerPath), Version='$($payload.VersionRaw)', Release='$($payload.Release)', Signatur=$($payload.SignatureStatus)"
-    Assert-VdaRuntimeRootGuardHeld
-    Start-ScheduledTask -TaskName $TaskName
-    Wait-VdaScheduledTaskHandoff `
+    # The protected Start-VdaScheduledTaskWithHandoff is invoked through Register-VdaScheduledTaskWithProtectedHandoff below.
+    $postRegistrationLogMessages = @(
+        "SYSTEM-Aufgabe registriert: $TaskName",
+        "Vorab gepruefter Quell-Installer: $($sourcePayload.InstallerPath)",
+        "Persistenter Payload: $stagedDirectory",
+        "Verwendeter Installer: $($payload.InstallerPath), Version='$($payload.VersionRaw)', Release='$($payload.Release)', Signatur=$($payload.SignatureStatus)"
+    )
+    Register-VdaScheduledTaskWithProtectedHandoff `
         -TaskName $TaskName `
+        -TaskDefinition $task `
         -Paths $paths `
-        -HandoffNonce $handoffNonce
+        -HandoffNonce $handoffNonce `
+        -TaskNamespaceGuard $taskNamespaceGuard `
+        -LogMessages $postRegistrationLogMessages
+    }
+    finally {
+        if ($null -ne $taskNamespaceGuard) {
+            $taskNamespaceGuard.Dispose()
+        }
+    }
 }
 
 function Invoke-VdaUpdateRun {
@@ -3304,17 +3877,10 @@ function Invoke-VdaUpdateRun {
                 $currentBootMarker = Get-BootMarker
                 if ($currentBootMarker -eq [string]$state.RebootBootMarker) {
                     Write-VdaLog -Level WARN -Message "Angeforderter Neustart ist noch nicht erfolgt: $($state.RebootReason)"
-                    if ([bool]$config.NoReboot) {
-                        return 3010
-                    }
-
-                    return Request-VdaReboot `
-                        -State $state `
-                        -StateFile $paths.StateFile `
-                        -NextPhase ([string]$state.NextPhase) `
-                        -Reason ([string]$state.RebootReason) `
-                        -MaxReboots ([int]$config.MaxReboots) `
-                        -DelaySeconds ([int]$config.RebootDelaySeconds)
+                    # The original request already persisted the transition and,
+                    # unless NoReboot was set, scheduled the countdown. Repeated
+                    # task triggers on the same boot are intentionally idempotent.
+                    return 3010
                 }
 
                 $nextPhase = [string]$state.NextPhase
@@ -3346,6 +3912,7 @@ function Invoke-VdaUpdateRun {
                         $comparison = Compare-VdaProductToPayload -Product $installedVda -Payload $payload
                         Write-VdaLog -Message "Installierter VDA: $($installedVda.DisplayName), Version=$($installedVda.DisplayVersion), Release=$($installedVda.Release). Ziel: Version=$($payload.VersionRaw), Release=$($payload.Release)."
                         if ($null -ne $comparison -and $comparison -ge 0) {
+                            Assert-VdaBrokerAgentRunning
                             Complete-VdaUpdate -State $state -StateFile $paths.StateFile -TaskName $TaskName -Message 'Zielversion oder neuerer VDA ist bereits installiert.'
                             return 0
                         }
@@ -3392,20 +3959,28 @@ function Invoke-VdaUpdateRun {
                         throw "VDA ist nach $($config.MaxUninstallAttempts) Deinstallationsversuchen weiterhin installiert."
                     }
 
-                    $uninstaller = Find-CachedVdaSetup
-                    if ([string]::IsNullOrWhiteSpace($uninstaller)) {
+                    $uninstallerLease = Find-CachedVdaSetup
+                    if ($null -eq $uninstallerLease) {
                         $uninstaller = $payload.InstallerPath
                         Write-VdaLog -Level WARN -Message 'Gecachter Citrix-Uninstaller fehlt; der bereitgestellte VDA-Installer wird mit /removeall verwendet.'
                     }
+                    else {
+                        $uninstaller = [string]$uninstallerLease.Path
+                    }
 
-                    $state.UninstallAttempts = [int]$state.UninstallAttempts + 1
-                    Save-VdaState -State $state -Path $paths.StateFile
-                    $uninstallArguments = '/removeall /quiet /noreboot /noresume /disableexperiencemetrics'
-                    $exitCode = Invoke-MonitoredProcess `
-                        -FilePath $uninstaller `
-                        -Arguments $uninstallArguments `
-                        -Operation "VDA-Deinstallation $($state.UninstallAttempts)/$($config.MaxUninstallAttempts)" `
-                        -TimeoutMinutes ([int]$config.ProcessTimeoutMinutes)
+                    try {
+                        $state.UninstallAttempts = [int]$state.UninstallAttempts + 1
+                        Save-VdaState -State $state -Path $paths.StateFile
+                        $uninstallArguments = '/removeall /quiet /noreboot /noresume /disableexperiencemetrics'
+                        $exitCode = Invoke-MonitoredProcess `
+                            -FilePath $uninstaller `
+                            -Arguments $uninstallArguments `
+                            -Operation "VDA-Deinstallation $($state.UninstallAttempts)/$($config.MaxUninstallAttempts)" `
+                            -TimeoutMinutes ([int]$config.ProcessTimeoutMinutes)
+                    }
+                    finally {
+                        Close-VdaTrustedExecutableLease -Lease $uninstallerLease
+                    }
                     $state.LastExitCode = $exitCode
                     $state.LastCitrixResult = Get-CitrixResult -ExitCode $exitCode
                     Save-VdaState -State $state -Path $paths.StateFile
@@ -3560,18 +4135,24 @@ function Invoke-VdaUpdateRun {
                     }
 
                     $preferRemotePc = $payload.InstallerName -match '(?i)CoreSetup'
-                    $resumeSetup = Find-CachedVdaSetup -PreferRemotePc:$preferRemotePc
-                    if ([string]::IsNullOrWhiteSpace($resumeSetup)) {
+                    $resumeSetupLease = Find-CachedVdaSetup -PreferRemotePc:$preferRemotePc
+                    if ($null -eq $resumeSetupLease) {
                         throw 'Citrix-Resume-Datei ist vorhanden, aber gecachter Setup-Launcher fehlt.'
                     }
+                    $resumeSetup = [string]$resumeSetupLease.Path
 
-                    $state.ResumeAttempts = [int]$state.ResumeAttempts + 1
-                    Save-VdaState -State $state -Path $paths.StateFile
-                    $exitCode = Invoke-MonitoredProcess `
-                        -FilePath $resumeSetup `
-                        -Arguments '' `
-                        -Operation "Citrix VDA Installationsfortsetzung $($state.ResumeAttempts)" `
-                        -TimeoutMinutes ([int]$config.ProcessTimeoutMinutes)
+                    try {
+                        $state.ResumeAttempts = [int]$state.ResumeAttempts + 1
+                        Save-VdaState -State $state -Path $paths.StateFile
+                        $exitCode = Invoke-MonitoredProcess `
+                            -FilePath $resumeSetup `
+                            -Arguments '' `
+                            -Operation "Citrix VDA Installationsfortsetzung $($state.ResumeAttempts)" `
+                            -TimeoutMinutes ([int]$config.ProcessTimeoutMinutes)
+                    }
+                    finally {
+                        Close-VdaTrustedExecutableLease -Lease $resumeSetupLease
+                    }
                     $state.LastExitCode = $exitCode
                     $state.LastCitrixResult = Get-CitrixResult -ExitCode $exitCode
                     Save-VdaState -State $state -Path $paths.StateFile
@@ -3622,15 +4203,7 @@ function Invoke-VdaUpdateRun {
                         throw "Installierter VDA ist aelter als der bereitgestellte Installer. Installiert='$($installedVda.DisplayVersion)', Ziel='$($payload.VersionRaw)'."
                     }
 
-                    $brokerService = Get-Service -Name 'BrokerAgent' -ErrorAction SilentlyContinue
-                    if ($null -eq $brokerService) {
-                        throw 'Citrix Desktop Service (BrokerAgent) wurde nach der Installation nicht gefunden.'
-                    }
-                    if ($brokerService.Status -ne 'Running') {
-                        Write-VdaLog -Level WARN -Message 'Citrix Desktop Service ist nicht gestartet; Startversuch.'
-                        Start-Service -Name 'BrokerAgent' -ErrorAction Stop
-                        $brokerService.WaitForStatus('Running', (New-TimeSpan -Seconds 30))
-                    }
+                    Assert-VdaBrokerAgentRunning
 
                     $pendingReasons = @(Get-PendingRebootReasons)
                     if ($pendingReasons.Count -gt 0) {
@@ -3718,20 +4291,38 @@ if ($MyInvocation.InvocationName -ne '.') {
     # the protected runtime root, then hand those immutable bytes to Sysnative.
     if (-not [Environment]::Is64BitProcess -and
         -not [string]::IsNullOrWhiteSpace($env:PROCESSOR_ARCHITEW6432)) {
-        $bootstrapRoot = Join-Path $pathsForEntry.Root 'Bootstrap'
+        $bootstrapRoot = $pathsForEntry.BootstrapDir
         $bootstrapRunDirectory = Join-Path $bootstrapRoot ([guid]::NewGuid().ToString('N'))
         $bootstrapScript = Join-Path $bootstrapRunDirectory 'VDA-Update-Orchestrator.ps1'
         $bootstrapConfig = Join-Path $bootstrapRunDirectory 'vda-update.config.psd1'
+        $bootstrapNamespaceGuard = $null
+        $bootstrapRunDirectoryGuard = $null
         try {
-            foreach ($directory in @($bootstrapRoot, $bootstrapRunDirectory)) {
-                Assert-NoReparsePointsInAncestors -Path $directory
-                if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
-                    $null = New-Item -ItemType Directory -Path $directory -Force
-                }
-                Assert-NoReparsePointsInAncestors -Path $directory
-                Assert-NoReparsePointsBelow -Path $directory
-                Set-ProtectedVdaDirectoryAcl -Path $directory
+            Assert-VdaRuntimeRootGuardHeld
+            try {
+                $bootstrapNamespaceGuard = [VdaSecurity.NoDeletePathGuard]::OpenRuntimeRootLocked($pathsForEntry.BootstrapDir)
             }
+            catch {
+                throw "Unable to freeze protected Bootstrap namespace before Sysnative staging: $($_.Exception.Message)"
+            }
+            Assert-NoReparsePointsInAncestors -Path $bootstrapRoot
+            Assert-NoReparsePointsBelow -Path $bootstrapRoot
+            Assert-VdaFileSystemObjectAclProtected -Path $bootstrapRoot
+
+            Assert-NoReparsePointsInAncestors -Path $bootstrapRunDirectory
+            $null = New-Item -ItemType Directory -Path $bootstrapRunDirectory -ErrorAction Stop
+            Assert-NoReparsePointsInAncestors -Path $bootstrapRunDirectory
+            Assert-NoReparsePointsBelow -Path $bootstrapRunDirectory
+            Set-ProtectedVdaDirectoryAcl -Path $bootstrapRunDirectory
+            try {
+                $bootstrapRunDirectoryGuard = [VdaSecurity.NoDeletePathGuard]::OpenRuntimeRootLocked($bootstrapRunDirectory)
+            }
+            catch {
+                throw "Unable to retain protected Sysnative run namespace: $($_.Exception.Message)"
+            }
+            Assert-NoReparsePointsInAncestors -Path $bootstrapRunDirectory
+            Assert-NoReparsePointsBelow -Path $bootstrapRunDirectory
+            Assert-VdaFileSystemObjectAclProtected -Path $bootstrapRunDirectory
 
             Write-VdaTrustedTaskArtifacts `
                 -ScriptPath $bootstrapScript `
@@ -3774,6 +4365,14 @@ if ($MyInvocation.InvocationName -ne '.') {
             exit 1
         }
         finally {
+            if ($null -ne $bootstrapRunDirectoryGuard) {
+                $bootstrapRunDirectoryGuard.Dispose()
+                $bootstrapRunDirectoryGuard = $null
+            }
+            if ($null -ne $bootstrapNamespaceGuard) {
+                $bootstrapNamespaceGuard.Dispose()
+                $bootstrapNamespaceGuard = $null
+            }
             foreach ($artifact in @($bootstrapScript, $bootstrapConfig)) {
                 if (Test-Path -LiteralPath $artifact) {
                     $item = Get-Item -LiteralPath $artifact -Force -ErrorAction SilentlyContinue
@@ -3790,7 +4389,7 @@ if ($MyInvocation.InvocationName -ne '.') {
 
     switch ($Action) {
         'Start' {
-            if ($null -ne (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)) {
+            if ($null -ne (Get-VdaScheduledTaskByExactName -Name $taskName)) {
                 throw "Scheduled task '$taskName' already exists. Refusing to replace or disable it; inspect it before using this orchestrator."
             }
             try {
@@ -3835,7 +4434,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             if (-not (Test-IsAdministrator)) {
                 throw 'Action RemoveTask muss als Administrator oder SYSTEM ausgefuehrt werden.'
             }
-            $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            $task = Get-VdaScheduledTaskByExactName -Name $taskName
             if ($null -ne $task) {
                 if (-not (Test-VdaScheduledTaskOwnership -Task $task -Paths $pathsForEntry)) {
                     throw "Scheduled task '$taskName' does not match this orchestrator's protected action and will not be removed."

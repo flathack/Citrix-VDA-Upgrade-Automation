@@ -49,6 +49,38 @@ Assert-True `
 $installTaskDefinition = (Get-Command Install-VdaUpdateTask -ErrorAction Stop).Definition
 Assert-True -Condition ($installTaskDefinition -notmatch 'SourceScript|ConfigurationPath') -Message 'SYSTEM handoff must not reopen mutable source script or configuration paths.'
 Assert-True -Condition ($installTaskDefinition -match 'Assert-VdaFileSystemObjectAclProtected') -Message 'Staged SYSTEM script and configuration ACLs must be verified before task registration.'
+$taskArtifactRemovalIndex = $installTaskDefinition.IndexOf('Remove-Item -LiteralPath $artifact')
+$taskNamespaceGuardIndex = $installTaskDefinition.IndexOf('OpenRuntimeRootLocked($paths.TaskDir)')
+$taskArtifactWriteIndex = $installTaskDefinition.IndexOf('Write-VdaTrustedTaskArtifacts')
+$taskRegisterIndex = $installTaskDefinition.IndexOf('Register-VdaScheduledTaskWithProtectedHandoff')
+$taskProtectedStartIndex = $installTaskDefinition.LastIndexOf('Register-VdaScheduledTaskWithProtectedHandoff')
+$taskNamespaceDisposeIndex = $installTaskDefinition.LastIndexOf('$taskNamespaceGuard.Dispose()')
+$registerHelperDefinition = (Get-Command Register-VdaScheduledTaskWithProtectedHandoff -ErrorAction Stop).Definition
+$helperRegisterIndex = $registerHelperDefinition.IndexOf('Register-ScheduledTask')
+$helperStartIndex = $registerHelperDefinition.IndexOf('Start-VdaScheduledTaskWithHandoff')
+$helperCleanupIndex = $registerHelperDefinition.LastIndexOf('Stop-VdaScheduledTaskAfterFailedHandoff')
+Assert-True -Condition (
+    $helperRegisterIndex -ge 0 -and
+    $helperRegisterIndex -lt $helperStartIndex -and
+    $helperStartIndex -lt $helperCleanupIndex
+) -Message 'The protected registration helper must bind Register, Start, and owned-task cleanup.'
+Assert-True -Condition (
+    $taskArtifactRemovalIndex -ge 0 -and
+    $taskArtifactRemovalIndex -lt $taskNamespaceGuardIndex -and
+    $taskNamespaceGuardIndex -lt $taskArtifactWriteIndex -and
+    $taskArtifactWriteIndex -lt $taskRegisterIndex -and
+    $taskRegisterIndex -lt $taskProtectedStartIndex -and
+    $taskProtectedStartIndex -lt $taskNamespaceDisposeIndex
+) -Message 'The Task namespace guard must bind artifact creation through protected start and acknowledged child takeover.'
+$protectedStartDefinition = (Get-Command Start-VdaScheduledTaskWithHandoff -ErrorAction Stop).Definition
+$protectedStartIndex = $protectedStartDefinition.IndexOf('Start-ScheduledTask')
+$protectedWaitIndex = $protectedStartDefinition.IndexOf('Wait-VdaScheduledTaskHandoff')
+$protectedCleanupIndex = $protectedStartDefinition.LastIndexOf('Stop-VdaScheduledTaskAfterFailedHandoff')
+Assert-True -Condition (
+    $protectedStartIndex -ge 0 -and
+    $protectedStartIndex -lt $protectedWaitIndex -and
+    $protectedWaitIndex -lt $protectedCleanupIndex
+) -Message 'A post-registration start or handoff error must invoke owned-task cleanup while the caller still retains the Task namespace guard.'
 $removePvsDefinition = (Get-Command Remove-PvsAgentRemnants -ErrorAction Stop).Definition
 Assert-True -Condition ($removePvsDefinition -match 'Remove-VdaCleanupTreeByHandle') -Message 'PVS cleanup must delete through namespace-frozen retained handles.'
 Assert-True -Condition ($removePvsDefinition -notmatch 'Remove-Item\s+-LiteralPath\s+\$resolvedPath\s+-Recurse') -Message 'PVS cleanup must not return to path-based recursive deletion after validation.'
@@ -62,10 +94,68 @@ Assert-True -Condition ($publicScriptContent -match 'SetFileInformationByHandle'
 $initializeRuntimeDefinition = (Get-Command Initialize-VdaUpdateDirectory -ErrorAction Stop).Definition
 Assert-True -Condition ($initializeRuntimeDefinition -match 'OpenRuntimeRootLocked') -Message 'Runtime initialization must reject pre-existing write/delete handles before trusting the predictable ProgramData root.'
 Assert-True -Condition ($initializeRuntimeDefinition -match 'VdaRuntimeRootGuard') -Message 'Runtime initialization must retain the exact protected root identity beyond pathname validation.'
-Assert-True -Condition (([regex]::Matches($installTaskDefinition, 'Assert-VdaRuntimeRootGuardHeld')).Count -ge 2) -Message 'Scheduled-task registration and start must both require the retained runtime-root guard.'
+Assert-True -Condition ($initializeRuntimeDefinition -match '\$paths\.PayloadDir') -Message 'Runtime initialization must treat Payload as an acquire-before-trust protected child namespace.'
+$initializeChildDefinition = (Get-Command Initialize-VdaProtectedRuntimeChildDirectory -ErrorAction Stop).Definition
+$childGuardOpenIndex = $initializeChildDefinition.IndexOf('OpenRuntimeRootLocked')
+$childTreeValidationIndex = $initializeChildDefinition.IndexOf('Assert-NoReparsePointsBelow')
+Assert-True -Condition ($childGuardOpenIndex -ge 0 -and $childGuardOpenIndex -lt $childTreeValidationIndex) -Message 'A pre-existing runtime child namespace must be share-probed before recursive trust validation.'
+Assert-True -Condition ($initializeRuntimeDefinition -match '\$paths\.BootstrapDir') -Message 'Runtime initialization must treat Bootstrap as a protected child namespace before Sysnative staging.'
+$trustedExecutableDefinition = (Get-Command Assert-VdaTrustedExecutable -ErrorAction Stop).Definition
+$trustedExecutableReadLockIndex = $trustedExecutableDefinition.IndexOf('OpenReadLocked')
+$trustedExecutableSignatureIndex = $trustedExecutableDefinition.IndexOf('Get-AuthenticodeSignature')
+Assert-True -Condition (
+    $trustedExecutableReadLockIndex -ge 0 -and
+    $trustedExecutableReadLockIndex -lt $trustedExecutableSignatureIndex -and
+    $trustedExecutableDefinition -match 'FileGuard'
+) -Message 'A cached launcher must retain a no-follow read lock over signature validation and privileged process use.'
+Assert-True -Condition ($trustedExecutableDefinition -match 'ChangePermissions' -and $trustedExecutableDefinition -match 'TakeOwnership') -Message 'Executable-root parent validation must reject ACL/ownership escalation rights.'
+$removePvsAncestryIndex = $removePvsDefinition.IndexOf('New-VdaRetainedDirectoryChain')
+$removePvsDeleteIndex = $removePvsDefinition.IndexOf('Remove-VdaCleanupTreeByHandle')
+Assert-True -Condition ($removePvsAncestryIndex -ge 0 -and $removePvsAncestryIndex -lt $removePvsDeleteIndex) -Message 'PVS cleanup must retain a no-follow ancestor chain before handle-bound deletion.'
+Assert-True -Condition (
+    ([regex]::Matches($installTaskDefinition, 'Assert-VdaRuntimeRootGuardHeld')).Count -ge 1 -and
+    ([regex]::Matches($protectedStartDefinition, 'Assert-VdaRuntimeRootGuardHeld')).Count -ge 1
+) -Message 'Scheduled-task registration and protected start must each require the retained runtime-root guard.'
+$waitHandoffDefinition = (Get-Command Wait-VdaScheduledTaskHandoff -ErrorAction Stop).Definition
+Assert-True -Condition ($waitHandoffDefinition -match '(?s)Write-VdaLog.*?-LogFile\s+\$Paths\.LogFile') -Message 'Early parent-side handoff logging must use the explicit protected path rather than uninitialized ambient script state.'
+$failedHandoffStopDefinition = (Get-Command Stop-VdaScheduledTaskAfterFailedHandoff -ErrorAction Stop).Definition
+$failedHandoffDisableIndex = $failedHandoffStopDefinition.IndexOf('Disable-ScheduledTask')
+$failedHandoffStopIndex = $failedHandoffStopDefinition.IndexOf('Stop-ScheduledTask')
+$failedHandoffUnregisterIndex = $failedHandoffStopDefinition.IndexOf('Unregister-ScheduledTask')
+$failedHandoffAbsenceIndex = $failedHandoffStopDefinition.LastIndexOf('Get-VdaScheduledTaskByExactName')
+Assert-True -Condition (
+    $failedHandoffDisableIndex -ge 0 -and
+    $failedHandoffDisableIndex -lt $failedHandoffStopIndex -and
+    $failedHandoffStopIndex -lt $failedHandoffUnregisterIndex -and
+    $failedHandoffUnregisterIndex -lt $failedHandoffAbsenceIndex
+) -Message 'A failed handoff must disable, stop, unregister, and confirm absence of the owned task before its caller can release the Task namespace guard.'
+$disableTaskDefinition = (Get-Command Disable-VdaTask -ErrorAction Stop).Definition
+Assert-True -Condition ($disableTaskDefinition -notmatch 'ErrorAction\s+SilentlyContinue') -Message 'Terminal-state task cleanup must not suppress scheduler lookup or disable failures.'
+Assert-True -Condition ($disableTaskDefinition -match 'ErrorAction\s+Stop') -Message 'Terminal-state task cleanup must propagate scheduler failures.'
+Assert-True -Condition ($disableTaskDefinition -match '(?s)Disable-ScheduledTask.*?Get-VdaScheduledTaskByExactName.*?Test-VdaScheduledTaskDisabled') -Message 'Terminal-state task cleanup must re-read and verify the disabled task state.'
+$disabledStateDefinition = (Get-Command Test-VdaScheduledTaskDisabled -ErrorAction Stop).Definition
+Assert-True -Condition ($disabledStateDefinition -match 'Settings' -and $disabledStateDefinition -match 'State') -Message 'Disabled-state verification must check the scheduler enabled setting with a state fallback.'
+$invokeRunDefinition = (Get-Command Invoke-VdaUpdateRun -ErrorAction Stop).Definition
+$sameBootBlock = [regex]::Match(
+    $invokeRunDefinition,
+    '(?s)if\s*\(\$currentBootMarker\s+-eq\s+\[string\]\$state\.RebootBootMarker\)\s*\{(?<Body>.*?)\n\s*\}\s*\n\s*\$nextPhase'
+)
+Assert-True -Condition $sameBootBlock.Success -Message 'AwaitingReboot same-boot handling block was not found.'
+Assert-True -Condition ($sameBootBlock.Groups['Body'].Value -notmatch 'Request-VdaReboot') -Message 'A repeated same-boot task run must not reschedule shutdown or consume another reboot attempt.'
 Assert-True -Condition ($publicScriptContent -match '(?s)Assert-VdaRuntimeRootGuardHeld\s+\$nativeProcess\s*=\s*Start-Process') -Message 'Sysnative relaunch must require the retained runtime-root guard immediately before process creation.'
 $runtimeGuardDisposeIndex = $publicScriptContent.LastIndexOf('$script:VdaRuntimeRootGuard.Dispose()')
 $sysnativeStartIndex = $publicScriptContent.IndexOf('$nativeProcess = Start-Process')
+$bootstrapNamespaceGuardIndex = $publicScriptContent.IndexOf('OpenRuntimeRootLocked($pathsForEntry.BootstrapDir)')
+$bootstrapRunDirectoryCreateIndex = $publicScriptContent.IndexOf('New-Item -ItemType Directory -Path $bootstrapRunDirectory')
+$bootstrapArtifactWriteIndex = $publicScriptContent.IndexOf('Write-VdaTrustedTaskArtifacts', $bootstrapRunDirectoryCreateIndex)
+$bootstrapNamespaceDisposeIndex = $publicScriptContent.LastIndexOf('$bootstrapNamespaceGuard.Dispose()')
+Assert-True -Condition (
+    $bootstrapNamespaceGuardIndex -ge 0 -and
+    $bootstrapNamespaceGuardIndex -lt $bootstrapRunDirectoryCreateIndex -and
+    $bootstrapRunDirectoryCreateIndex -lt $bootstrapArtifactWriteIndex -and
+    $bootstrapArtifactWriteIndex -lt $sysnativeStartIndex -and
+    $sysnativeStartIndex -lt $bootstrapNamespaceDisposeIndex
+) -Message 'The retained Bootstrap namespace guard must bind random run-directory creation and artifact use through completion of the Sysnative child.'
 Assert-True -Condition ($runtimeGuardDisposeIndex -gt $sysnativeStartIndex) -Message 'The runtime-root guard must outlive Sysnative process use and be disposed only by the outer entrypoint finally block.'
 Assert-True -Condition ($publicScriptContent -notmatch '(?s)\$nativeArguments\s*=.*?\$PSCommandPath') -Message '32-bit relaunch must not reopen the mutable source script path.'
 
@@ -80,6 +170,15 @@ Assert-Equal -Actual $timeoutRange.MaxRange -Expected 720 -Message 'Runtime proc
 Assert-Equal -Actual $config.StateDirectory -Expected 'C:\ProgramData\Citrix-VDA-Update' -Message 'Example state directory.'
 Assert-True -Condition ([string]::IsNullOrWhiteSpace([string]$config.AdminStatusDirectory)) -Message 'Example configuration must not publish administrator status to a network or local share by default.'
 Assert-True -Condition ($config.InstallArguments -notmatch '(?i)/controllers\s+[^<]') -Message 'Example configuration must not contain organization-specific controllers.'
+$runtimeTestRoot = Join-Path ([IO.Path]::GetTempPath()) 'vda-runtime-layout'
+$runtimePaths = Get-VdaUpdatePaths -Root $runtimeTestRoot
+Assert-Equal -Actual $runtimePaths.TaskDir -Expected (Join-Path $runtimeTestRoot 'Task') -Message 'Mutable scheduled-task artifacts must use a dedicated protected child namespace.'
+Assert-Equal -Actual $runtimePaths.ScriptCopy -Expected (Join-Path (Join-Path $runtimeTestRoot 'Task') 'VDA-Update-Orchestrator.ps1') -Message 'The SYSTEM script must not be a direct child of the retained runtime root.'
+Assert-Equal -Actual $runtimePaths.ConfigCopy -Expected (Join-Path (Join-Path $runtimeTestRoot 'Task') 'vda-update.config.psd1') -Message 'The SYSTEM configuration must not be a direct child of the retained runtime root.'
+Assert-Equal -Actual $runtimePaths.StateDir -Expected (Join-Path $runtimeTestRoot 'State') -Message 'Mutable state must use a dedicated protected child namespace.'
+Assert-Equal -Actual $runtimePaths.StateFile -Expected (Join-Path (Join-Path $runtimeTestRoot 'State') 'state.json') -Message 'Atomic state replacement must occur below State rather than directly below the guarded root.'
+Assert-Equal -Actual $runtimePaths.BootstrapDir -Expected (Join-Path $runtimeTestRoot 'Bootstrap') -Message 'Sysnative artifacts must use a dedicated protected Bootstrap namespace.'
+Assert-Equal -Actual $runtimePaths.PayloadDir -Expected (Join-Path $runtimeTestRoot 'Payload') -Message 'Staged installers must use a dedicated protected Payload namespace.'
 
 $temporaryConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-config-$([guid]::NewGuid().ToString('N')).psd1"
 $unsafeCleanupConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-unsafe-cleanup-$([guid]::NewGuid().ToString('N')).psd1"
@@ -93,6 +192,7 @@ $unsafeNumericConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-unsafe-n
 $oversizedConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-oversized-$([guid]::NewGuid().ToString('N')).psd1"
 $configReparseRoot = Join-Path ([IO.Path]::GetTempPath()) "vda-public-config-reparse-$([guid]::NewGuid().ToString('N'))"
 $dynamicConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-dynamic-$([guid]::NewGuid().ToString('N')).psd1"
+$signedPositiveConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-signed-positive-$([guid]::NewGuid().ToString('N')).psd1"
 $multiStatementConfig = Join-Path ([IO.Path]::GetTempPath()) "vda-public-multistatement-$([guid]::NewGuid().ToString('N')).psd1"
 $mutableConfigSource = Join-Path ([IO.Path]::GetTempPath()) "vda-public-mutable-config-$([guid]::NewGuid().ToString('N')).psd1"
 $mutableScriptSource = Join-Path ([IO.Path]::GetTempPath()) "vda-public-mutable-script-$([guid]::NewGuid().ToString('N')).ps1"
@@ -165,6 +265,10 @@ try {
     Assert-Equal -Actual $customConfig.TaskName -Expected 'Citrix VDA Update Orchestrator' -Message 'Fixed task name for collision safety.'
     Assert-Equal -Actual $customConfig.MaxReboots -Expected 4 -Message 'External numeric configuration override.'
     Assert-True -Condition ([bool]$customConfig.NoReboot) -Message 'External boolean configuration override.'
+
+    '@{ MaxReboots = +4 }' | Set-Content -LiteralPath $signedPositiveConfig -Encoding UTF8
+    $signedPositiveConfiguration = Get-VdaConfiguration -Path $signedPositiveConfig
+    Assert-Equal -Actual $signedPositiveConfiguration.MaxReboots -Expected 4 -Message 'A syntactically signed positive integer literal must remain accepted without allowing coercive unary expressions.'
 
     "@{ PvsAgentDirectory = 'C:\Not-The-Citrix-PvsAgent-Directory' }" | Set-Content -LiteralPath $unsafeCleanupConfig -Encoding UTF8
     $unsafeCleanupRejected = $false
@@ -277,6 +381,24 @@ try {
     catch { $dynamicConfigRejected = $_.Exception.Message -match 'dynamic|unsafe' }
     Assert-True -Condition $dynamicConfigRejected -Message 'Configuration data must reject dynamic PowerShell expressions.'
 
+    $coerciveLiteralLookalikes = @(
+        "@{ NoReboot = [bool]'false' }",
+        "@{ NoReboot = [bool]0 }",
+        "@{ MaxReboots = [int]'4' }",
+        '@{ MaxReboots = [int](1 + 3) }',
+        '@{ MaxReboots = (4) }',
+        "@{ InstallerDirectory = [string]'C:\VDA-Installer' }",
+        '@{ InstallerDirectory = "$env:TEMP" }',
+        '@{ ("Max" + "Reboots") = 4 }'
+    )
+    foreach ($coerciveLiteralLookalike in $coerciveLiteralLookalikes) {
+        $coerciveLiteralLookalike | Set-Content -LiteralPath $dynamicConfig -Encoding UTF8
+        $coerciveLiteralRejected = $false
+        try { Get-VdaConfiguration -Path $dynamicConfig | Out-Null }
+        catch { $coerciveLiteralRejected = $_.Exception.Message -match 'dynamic|unsafe|literal' }
+        Assert-True -Condition $coerciveLiteralRejected -Message "Configuration data must reject coercive AST expression: $coerciveLiteralLookalike"
+    }
+
     "@{ MaxReboots = 4 }`nWrite-Output 'unexpected statement'" | Set-Content -LiteralPath $multiStatementConfig -Encoding UTF8
     $multiStatementRejected = $false
     try { Get-VdaConfiguration -Path $multiStatementConfig | Out-Null }
@@ -298,8 +420,8 @@ try {
     $savedSystemRoot = $env:SystemRoot
     $env:SystemRoot = 'C:\Windows'
     $taskPaths = @{
-        ScriptCopy = 'C:\ProgramData\Citrix-VDA-Update\VDA-Update-Orchestrator.ps1'
-        ConfigCopy = 'C:\ProgramData\Citrix-VDA-Update\vda-update.config.psd1'
+        ScriptCopy = 'C:\ProgramData\Citrix-VDA-Update\Task\VDA-Update-Orchestrator.ps1'
+        ConfigCopy = 'C:\ProgramData\Citrix-VDA-Update\Task\vda-update.config.psd1'
     }
     $taskHandoffNonce = '0123456789abcdef0123456789abcdef'
     $taskArguments = New-VdaScheduledTaskArguments -Paths $taskPaths -HandoffNonce $taskHandoffNonce
@@ -413,6 +535,16 @@ try {
     }
     Assert-True -Condition $traversalPayloadRejected -Message 'Persisted installer paths containing traversal segments must not escape the protected payload root.'
 
+    $invokeRunDefinition = (Get-Command Invoke-VdaUpdateRun -ErrorAction Stop).Definition
+    $detectComparisonIndex = $invokeRunDefinition.IndexOf('$comparison -ge 0')
+    $detectBrokerIndex = $invokeRunDefinition.IndexOf('Assert-VdaBrokerAgentRunning', $detectComparisonIndex)
+    $detectCompleteIndex = $invokeRunDefinition.IndexOf('Complete-VdaUpdate', $detectComparisonIndex)
+    Assert-True -Condition (
+        $detectComparisonIndex -ge 0 -and
+        $detectBrokerIndex -gt $detectComparisonIndex -and
+        $detectBrokerIndex -lt $detectCompleteIndex
+    ) -Message 'Detect must verify BrokerAgent before completing an equal-or-newer VDA run.'
+
     $invalidState = New-VdaState
     $invalidState['UnexpectedStateKey'] = 'must fail closed'
     $invalidState | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $invalidStateFile -Encoding UTF8
@@ -515,6 +647,7 @@ finally {
     Remove-Item -LiteralPath $oversizedConfig -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $configReparseRoot -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $dynamicConfig -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $signedPositiveConfig -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $multiStatementConfig -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $mutableConfigSource -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $mutableScriptSource -Force -ErrorAction SilentlyContinue

@@ -1,8 +1,5 @@
 # Administrator guide
 
-> [!WARNING]
-> **This is an unpublished development snapshot and must not be deployed.** Its Windows security/release gates are not yet complete. Follow this runbook only after the repository publishes an explicitly release-ready version.
-
 This runbook is for administrators who operate `VDA-Update-Orchestrator.ps1` in a controlled Windows environment. Read it before deployment; the workflow changes installed software and can reboot endpoints.
 
 ## 1. Decide whether this tool fits the target
@@ -36,7 +33,7 @@ Before `Start`:
 |---|---|---|
 | `InstallerDirectory` | Local directory containing VDA installer binaries. | Use a locally available, access-controlled staging path. |
 | `InstallArguments` | Citrix VDA command-line options. | Begin with the template and add only documented, tested deployment-specific switches. The script appends exact `/quiet`, `/noreboot`, and `/noresume` tokens when absent; it does not interpret or remove conflicting vendor-specific options. Administrators must validate the resulting semantics. |
-| `StateDirectory` | State, logs, staged installer, and copies used by the task. | **Fixed** to `C:\ProgramData\Citrix-VDA-Update`. The script rejects other paths and reparse points, hardens and verifies the ACL, then retains a namespace guard through task or Sysnative process start. A conflicting pre-existing mutable handle aborts execution. |
+| `StateDirectory` | State, logs, staged installer, and copies used by the task. | **Fixed** to `C:\ProgramData\Citrix-VDA-Update`. The script rejects other paths and reparse points, hardens and verifies the root plus its `State`, `Task`, `Logs`, `Handoff`, `Bootstrap`, and `Payload` child namespaces, then retains the root guard through a confirmed task or Sysnative child handoff. A conflicting pre-existing mutable handle aborts execution. |
 | `TaskName` | Scheduled task name. | **Fixed** to `Citrix VDA Update Orchestrator` to avoid replacing an unrelated task. |
 | `AdminStatusDirectory` | Optional location for one compact status report. | Leave blank, or use only the protected `C:\ProgramData\Citrix-VDA-Update\AdminStatus` child path. Other destinations are rejected. |
 | `AdminStatusLogName` | Leaf file name for the optional compact status report. | Must be a non-empty file name without directory components. |
@@ -46,9 +43,9 @@ Before `Start`:
 | `RebootDelaySeconds` | Delay before a requested restart. | Exact integer from `0` through `3600`; allow enough time to notify connected users. |
 | `NoReboot` | Records a reboot requirement without scheduling it. | Use only where an external, tested reboot controller continues the workflow. |
 
-The external configuration is limited to 64 KiB, opened once through a retained no-follow handle, and parsed from those exact bytes as one literal PowerShell hashtable. Unknown keys, dynamic expressions, coercive or out-of-range numeric values, and non-Boolean Boolean options are rejected. The protected SYSTEM configuration is regenerated from the validated in-memory values rather than copied from a mutable source path, and it cannot disable signature validation. The same bound-artifact handoff is used when a 32-bit deployment agent relaunches through 64-bit Sysnative PowerShell. The retained runtime-root guard is not released until the scheduled task or trusted 64-bit child has started, preventing a rename/recreate exchange at the fixed path between validation and privileged use.
+The external configuration is limited to 64 KiB, opened once through a retained no-follow handle, and parsed from those exact bytes as one literal PowerShell hashtable. Unknown keys, type casts, interpolated strings, parenthesized or computed expressions, coercive or out-of-range numeric values, and non-Boolean Boolean options are rejected. The protected SYSTEM configuration is regenerated from the validated in-memory values rather than copied from a mutable source path, and it cannot disable signature validation. Mutable state and privileged artifacts live below dedicated protected child namespaces because the retained root guard intentionally blocks rename/delete operations on direct root children. After stale task artifacts are removed, a separate retained `Task` namespace guard binds creation and byte verification of the new script/configuration through registration, process start, and confirmed child takeover. For a 32-bit deployment agent, the protected `Bootstrap` parent is frozen before a random run directory is created; retained parent and run-directory guards then bind the regenerated artifacts until the 64-bit Sysnative PowerShell child exits. For the asynchronous scheduled-task start, the parent retains its runtime-root guard until a nonce-bound acknowledgement proves that the SYSTEM child holds the same root identity. A post-registration start error or missing/invalid acknowledgement invokes disable/stop/unregister and absence verification while that guard is held. Successful verification permits normal release; any cleanup error is surfaced and may leave a residual task that must be handled as described in section 5.
 
-Cached uninstall/resume launchers are executable input. The orchestrator accepts them only below fixed Citrix cache roots, with protected ownership/ACLs, no reparse points, a valid Authenticode chain, and an exact Citrix or Cloud Software Group publisher name. Invalid candidates are ignored and logged.
+Cached uninstall/resume launchers are executable input. The orchestrator accepts them only below fixed Citrix cache roots after a no-follow, acquire-before-trust directory-chain probe, protected ownership/ACL checks, reparse rejection, a valid Authenticode chain, and an exact Citrix or Cloud Software Group publisher name. The exact validated file remains read-locked until the launched process exits. Invalid candidates are ignored and logged.
 
 ## 4. Deployment and monitoring
 
@@ -64,18 +61,18 @@ Observe progress without starting a new task:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\VDA-Update-Orchestrator.ps1 -Action Status -ConfigPath .\vda-update.config.psd1
 ```
 
-Interpret `state.json` as the authoritative status only inside the protected runtime directory. The reader rejects unknown/missing keys, invalid types or ranges, unsupported phases, oversized JSON, reparse-point files, and installer paths outside the canonical payload root:
+Interpret `State\state.json` as the authoritative status only inside the protected runtime directory. The reader rejects unknown/missing keys, invalid types or ranges, unsupported phases, oversized JSON, reparse-point files, and installer paths outside the canonical payload root:
 
 - `Detect`, `Uninstall`, `PostUninstall`, `CleanupPvsAgent`, `Install`, `ResumeInstall`, and `Verify` are active phases.
-- `AwaitingReboot` means state was persisted before a restart; the scheduled task continues after the next boot.
-- `Completed` means version comparison and `BrokerAgent` verification passed; the task is disabled.
-- `Failed` means a bound was reached or an unrecoverable error occurred; the task is disabled and requires human diagnosis.
+- `AwaitingReboot` means state was persisted before a restart; the scheduled task continues after the next boot. Repeated triggers on the same boot return the existing pending-reboot result without aborting/rescheduling shutdown or incrementing `RebootCount`.
+- `Completed` means version comparison and `BrokerAgent` verification passed; the task disable operation was performed and re-read from Task Scheduler before success returned.
+- `Failed` means a bound was reached or an unrecoverable error occurred and requires human diagnosis. Task lookup/ownership/disable failures are surfaced rather than silently reported as a successful disable.
 
 ## 5. Failure handling and recovery
 
-1. Do not repeatedly run `Start` against an active endpoint. First inspect `state.json` and `Logs\VDA-Update-Orchestrator.log`. If the fixed task name already exists, the script fails closed rather than replacing it; inspect it and use `RemoveTask` only after confirming it belongs to this orchestrator.
+1. Do not repeatedly run `Start` against an active endpoint. First inspect `State\state.json` and `Logs\VDA-Update-Orchestrator.log`. If the fixed task name already exists, the script fails closed rather than replacing it; inspect it and use `RemoveTask` only after confirming it belongs to this orchestrator.
 2. For `AwaitingReboot`, determine whether the required reboot occurred. If `NoReboot` is enabled, perform the approved external reboot and allow the startup task to resume.
-3. For `Failed`, preserve `state.json`, both logs, and the selected installer metadata for support evidence.
+3. For `Failed`, preserve `State\state.json`, both logs, and the selected installer metadata for support evidence. If the error reports failed task cleanup, treat the fixed task name as potentially residual: inspect its exact action/principal/triggers and disable or remove it before allowing another automated start.
 4. To prevent future automated runs without deleting evidence, use:
 
    ```powershell
@@ -95,3 +92,7 @@ Interpret `state.json` as the authoritative status only inside the protected run
 ## 7. Limitations
 
 The script cannot determine whether every custom Citrix option is correct for your environment, guarantee rollback of an interrupted VDA upgrade, or replace vendor support. It does not download installers. It assumes a supported Windows 10/11 single-session VDA installer and Windows Scheduled Tasks are available. Publisher-name checks validate the signing identity and trusted Authenticode chain but are not certificate-thumbprint pinning; retain your independently approved installer hash in change records.
+
+## 8. Source provenance
+
+The public orchestrator was extracted and generalized from the repository owner's `Citrix/VDA-Update/VDA-Update-Orchestrator-v2.ps1` in `flathack/MyScripts` at commit `0a1132e63eea4964a97be15b910646e8822b272e`; that original file's SHA-256 was `45297974198d37b31077675f798bafb85615363096766df86c0e8b893f8d118c`. Private deployment defaults were removed before publication.
