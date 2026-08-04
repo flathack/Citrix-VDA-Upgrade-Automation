@@ -3266,6 +3266,7 @@ function Save-VdaState {
 
     $State.LastRunAt = (Get-Date).ToString('o')
     $temporaryPath = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    $backupPath = "$Path.$([guid]::NewGuid().ToString('N')).bak"
     $stateBytes = (New-Object Text.UTF8Encoding($false, $true)).GetBytes(
         ($State | ConvertTo-Json -Depth 6)
     )
@@ -3289,11 +3290,18 @@ function Save-VdaState {
         }
         Assert-VdaFileSystemObjectAclProtected -Path $temporaryPath
 
+        # Windows PowerShell 5.1/.NET Framework rejects a null backup path in
+        # File.Replace and cannot replace the source while this write handle is
+        # still open. Close the durable stream first and use a unique backup in
+        # the same protected State directory to preserve atomic replacement.
+        $stateStream.Dispose()
+        $stateStream = $null
+
         $replacementComplete = $false
         for ($attempt = 1; $attempt -le 20; $attempt++) {
             try {
                 if (Test-Path -LiteralPath $Path -PathType Leaf) {
-                    [IO.File]::Replace($temporaryPath, $Path, $null, $true)
+                    [IO.File]::Replace($temporaryPath, $Path, $backupPath, $true)
                 }
                 else {
                     [IO.File]::Move($temporaryPath, $Path)
@@ -3316,8 +3324,9 @@ function Save-VdaState {
         if (-not $replacementComplete) {
             throw "State replacement did not complete: $Path"
         }
-        $stateStream.Dispose()
-        $stateStream = $null
+        if (Test-Path -LiteralPath $backupPath) {
+            Remove-Item -LiteralPath $backupPath -Force -ErrorAction Stop
+        }
         Assert-NoReparsePointsInAncestors -Path $Path
         Assert-VdaFileSystemObjectAclProtected -Path $Path
         Write-VdaAdminStatus -State $State
@@ -3328,6 +3337,9 @@ function Save-VdaState {
         }
         if (Test-Path -LiteralPath $temporaryPath) {
             Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $backupPath) {
+            Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
         }
     }
 }

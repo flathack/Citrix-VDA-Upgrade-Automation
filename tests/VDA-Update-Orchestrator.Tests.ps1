@@ -201,6 +201,23 @@ $preInitializationLog = Join-Path ([IO.Path]::GetTempPath()) "vda-public-preinit
 $reparseTestRoot = Join-Path ([IO.Path]::GetTempPath()) "vda-public-reparse-$([guid]::NewGuid().ToString('N'))"
 $ancestorReparseRoot = Join-Path ([IO.Path]::GetTempPath()) "vda-public-ancestor-reparse-$([guid]::NewGuid().ToString('N'))"
 $trustedArtifactRoot = Join-Path ([IO.Path]::GetTempPath()) "vda-public-trusted-artifacts-$([guid]::NewGuid().ToString('N'))"
+$stateReplacementRoot = Join-Path ([IO.Path]::GetTempPath()) "vda-public-state-replacement-$([guid]::NewGuid().ToString('N'))"
+$symbolicLinkProbeRoot = Join-Path ([IO.Path]::GetTempPath()) "vda-public-symlink-probe-$([guid]::NewGuid().ToString('N'))"
+$canCreateSymbolicLinks = $false
+try {
+    $null = New-Item -ItemType Directory -Path $symbolicLinkProbeRoot -Force
+    $probeTarget = Join-Path $symbolicLinkProbeRoot 'target'
+    $probeLink = Join-Path $symbolicLinkProbeRoot 'link'
+    $null = New-Item -ItemType Directory -Path $probeTarget
+    $null = New-Item -ItemType SymbolicLink -Path $probeLink -Target $probeTarget -ErrorAction Stop
+    $canCreateSymbolicLinks = $true
+}
+catch {
+    Write-Warning 'Three reparse-point tests are skipped because this session cannot create symbolic links. Run elevated or enable Windows Developer Mode for the complete suite.'
+}
+finally {
+    Remove-Item -LiteralPath $symbolicLinkProbeRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
 try {
     $script:VdaBootstrapLog = $preInitializationLog
     $script:VdaRuntimeInitialized = $false
@@ -365,15 +382,17 @@ try {
     catch { $oversizedConfigRejected = $_.Exception.Message -match 'too large' }
     Assert-True -Condition $oversizedConfigRejected -Message 'Configuration files larger than the fail-closed size limit must be rejected.'
 
-    $null = New-Item -ItemType Directory -Path $configReparseRoot -Force
-    $configReparseTarget = Join-Path $configReparseRoot 'target.psd1'
-    $configReparseLink = Join-Path $configReparseRoot 'linked.psd1'
-    '@{}' | Set-Content -LiteralPath $configReparseTarget -Encoding UTF8
-    $null = New-Item -ItemType SymbolicLink -Path $configReparseLink -Target $configReparseTarget -ErrorAction Stop
-    $configReparseRejected = $false
-    try { Get-VdaConfiguration -Path $configReparseLink | Out-Null }
-    catch { $configReparseRejected = $_.Exception.Message -match 'regular no-follow|reparse' }
-    Assert-True -Condition $configReparseRejected -Message 'Configuration input must reject reparse-point files.'
+    if ($canCreateSymbolicLinks) {
+        $null = New-Item -ItemType Directory -Path $configReparseRoot -Force
+        $configReparseTarget = Join-Path $configReparseRoot 'target.psd1'
+        $configReparseLink = Join-Path $configReparseRoot 'linked.psd1'
+        '@{}' | Set-Content -LiteralPath $configReparseTarget -Encoding UTF8
+        $null = New-Item -ItemType SymbolicLink -Path $configReparseLink -Target $configReparseTarget -ErrorAction Stop
+        $configReparseRejected = $false
+        try { Get-VdaConfiguration -Path $configReparseLink | Out-Null }
+        catch { $configReparseRejected = $_.Exception.Message -match 'regular no-follow|reparse' }
+        Assert-True -Condition $configReparseRejected -Message 'Configuration input must reject reparse-point files.'
+    }
 
     '@{ MaxReboots = $(Get-Random) }' | Set-Content -LiteralPath $dynamicConfig -Encoding UTF8
     $dynamicConfigRejected = $false
@@ -605,34 +624,57 @@ try {
     catch { $invalidStateInstallerRejected = $_.Exception.Message -match 'InstallerPath' }
     Assert-True -Condition $invalidStateInstallerRejected -Message 'Persistent state must reject installer paths escaping the fixed payload root.'
 
-    $null = New-Item -ItemType Directory -Path $reparseTestRoot -Force
-    $null = New-Item -ItemType Directory -Path (Join-Path $reparseTestRoot 'RegularChild') -Force
-    Assert-NoReparsePointsBelow -Path $reparseTestRoot
-    $linkTarget = Join-Path $reparseTestRoot 'LinkTarget'
-    $null = New-Item -ItemType Directory -Path $linkTarget -Force
-    $null = New-Item -ItemType SymbolicLink -Path (Join-Path $reparseTestRoot 'LinkedChild') -Target $linkTarget -ErrorAction Stop
-    $reparseRejected = $false
-    try {
+    if ($canCreateSymbolicLinks) {
+        $null = New-Item -ItemType Directory -Path $reparseTestRoot -Force
+        $null = New-Item -ItemType Directory -Path (Join-Path $reparseTestRoot 'RegularChild') -Force
         Assert-NoReparsePointsBelow -Path $reparseTestRoot
-    }
-    catch {
-        $reparseRejected = $_.Exception.Message -match 'reparse point'
-    }
-    Assert-True -Condition $reparseRejected -Message 'Recursive cleanup guard must reject descendant reparse points.'
+        $linkTarget = Join-Path $reparseTestRoot 'LinkTarget'
+        $null = New-Item -ItemType Directory -Path $linkTarget -Force
+        $null = New-Item -ItemType SymbolicLink -Path (Join-Path $reparseTestRoot 'LinkedChild') -Target $linkTarget -ErrorAction Stop
+        $reparseRejected = $false
+        try {
+            Assert-NoReparsePointsBelow -Path $reparseTestRoot
+        }
+        catch {
+            $reparseRejected = $_.Exception.Message -match 'reparse point'
+        }
+        Assert-True -Condition $reparseRejected -Message 'Recursive cleanup guard must reject descendant reparse points.'
 
-    $null = New-Item -ItemType Directory -Path $ancestorReparseRoot -Force
-    $trustedAncestor = Join-Path $ancestorReparseRoot 'TrustedAncestor'
-    $null = New-Item -ItemType Directory -Path $trustedAncestor -Force
-    $linkedAncestor = Join-Path $ancestorReparseRoot 'LinkedAncestor'
-    $null = New-Item -ItemType SymbolicLink -Path $linkedAncestor -Target $trustedAncestor -ErrorAction Stop
-    $ancestorReparseRejected = $false
-    try {
-        Assert-NoReparsePointsInAncestors -Path (Join-Path $linkedAncestor 'Child')
+        $null = New-Item -ItemType Directory -Path $ancestorReparseRoot -Force
+        $trustedAncestor = Join-Path $ancestorReparseRoot 'TrustedAncestor'
+        $null = New-Item -ItemType Directory -Path $trustedAncestor -Force
+        $linkedAncestor = Join-Path $ancestorReparseRoot 'LinkedAncestor'
+        $null = New-Item -ItemType SymbolicLink -Path $linkedAncestor -Target $trustedAncestor -ErrorAction Stop
+        $ancestorReparseRejected = $false
+        try {
+            Assert-NoReparsePointsInAncestors -Path (Join-Path $linkedAncestor 'Child')
+        }
+        catch {
+            $ancestorReparseRejected = $_.Exception.Message -match 'ancestor reparse point'
+        }
+        Assert-True -Condition $ancestorReparseRejected -Message 'Protected state guard must reject reparse points in parent components.'
     }
-    catch {
-        $ancestorReparseRejected = $_.Exception.Message -match 'ancestor reparse point'
-    }
-    Assert-True -Condition $ancestorReparseRejected -Message 'Protected state guard must reject reparse points in parent components.'
+
+    function Assert-VdaRuntimeRootGuardHeld {}
+    function Assert-NoReparsePointsInAncestors { param([string]$Path) }
+    function Assert-VdaFileSystemObjectAclProtected { param([string]$Path) }
+    function Write-VdaAdminStatus { param([hashtable]$State) }
+
+    $null = New-Item -ItemType Directory -Path $stateReplacementRoot -Force
+    $replacementStatePath = Join-Path $stateReplacementRoot 'state.json'
+    $firstReplacementState = New-VdaState
+    $firstReplacementState.LastMessage = 'first state'
+    Save-VdaState -State $firstReplacementState -Path $replacementStatePath
+    $secondReplacementState = New-VdaState
+    $secondReplacementState.LastMessage = 'second state'
+    Save-VdaState -State $secondReplacementState -Path $replacementStatePath
+    $persistedReplacementState = Read-VdaState -Path $replacementStatePath
+    Assert-Equal -Actual $persistedReplacementState.LastMessage -Expected 'second state' -Message 'Existing state must be atomically replaced under Windows PowerShell 5.1.'
+    $replacementArtifacts = @(
+        Get-ChildItem -LiteralPath $stateReplacementRoot -Force |
+            Where-Object { $_.Name -match '^state\.json\..+\.(?:tmp|bak)$' }
+    )
+    Assert-Equal -Actual $replacementArtifacts.Count -Expected 0 -Message 'Atomic state replacement must remove temporary and backup files.'
 }
 finally {
     Remove-Item -LiteralPath $temporaryConfig -Force -ErrorAction SilentlyContinue
@@ -656,6 +698,7 @@ finally {
     Remove-Item -LiteralPath $reparseTestRoot -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $ancestorReparseRoot -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $trustedArtifactRoot -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $stateReplacementRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host 'Public VDA orchestrator tests passed.'
